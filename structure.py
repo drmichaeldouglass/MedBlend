@@ -201,7 +201,7 @@ def _build_geometry(image_slices: list[pydicom.Dataset]):
     if rows <= 0 or cols <= 0:
         raise ValueError("Referenced images have invalid Rows/Columns.")
 
-    for slice_number, image_slice in enumerate(sorted_slices[1:], start=2):
+    for slice_number, image_slice in enumerate(sorted_slices, start=1):
         current_rows = int(getattr(image_slice, "Rows", 0))
         current_cols = int(getattr(image_slice, "Columns", 0))
         if (current_rows, current_cols) != (rows, cols):
@@ -364,13 +364,24 @@ def _build_geometry_from_contours(dicom_structure: pydicom.Dataset):
     if len(unique_slices) > 1:
         # A missing contour plane leaves a gap. The median gap may move or
         # merge contours, so verify the inferred lattice against every plane.
-        deltas = np.diff(unique_slices)
-        smallest_gap = np.min(deltas)
-        intervals = np.rint(deltas / smallest_gap)
-        slice_spacing = (max_slice - min_slice) / np.sum(intervals)
         distances = np.asarray(unique_slices) - min_slice
-        grid_distances = np.rint(distances / slice_spacing) * slice_spacing
-        if not np.allclose(distances, grid_distances, rtol=0, atol=1e-3):
+        smallest_gap = float(np.min(np.diff(distances)))
+        # The smallest observed gap can itself span missing planes. Try
+        # successively finer subdivisions, preferring the coarsest fit.
+        # Bound refinement so noise cannot imply an enormous mask.
+        slice_spacing = None
+        for subdivisions in range(1, 65):
+            intervals = round(float(distances[-1]) * subdivisions / smallest_gap)
+            if intervals > 8192:
+                break
+            candidate = float(distances[-1]) / intervals
+            indices = np.rint(distances / candidate)
+            if np.all(np.diff(indices) > 0) and np.allclose(
+                distances, indices * candidate, rtol=0, atol=1e-3
+            ):
+                slice_spacing = candidate
+                break
+        if slice_spacing is None:
             raise ValueError("Could not infer uniform contour spacing. Supply the reference images.")
 
     rows = max(1, int(np.ceil((max_row - min_row) / row_spacing)) + 2)
@@ -558,8 +569,7 @@ def iter_roi_masks(dicom_structure: pydicom.Dataset, geometry):
     than letting it vanish from the import silently.
 
     ``skipped_contours`` counts contours that could not be rasterised at all -
-    either outside the reconstructed slice range, or carrying coordinates that
-    are not finite numbers.
+    including off-grid planes, tilted contours and malformed coordinates.
     """
 
     roi_names = {}
@@ -593,10 +603,12 @@ def iter_roi_masks(dicom_structure: pydicom.Dataset, geometry):
                 # A mask slice cannot represent a polygon tilted across planes.
                 skipped += 1
                 continue
-            slice_index = int(np.rint(np.mean(ijk[:, 2])))
-            if slice_index < 0 or slice_index >= num_slices:
-                # The contour lies outside the reconstructed slice range, which
-                # happens when only part of the referenced series is present.
+            plane = float(np.mean(ijk[:, 2]))
+            slice_index = int(np.rint(plane))
+            # Never fold contours on a missing plane onto a neighbouring
+            # slice, where XOR can erase valid contours.
+            distance_mm = abs(plane - slice_index) * geometry["spacing"][0]
+            if not 0 <= slice_index < num_slices or distance_mm > 1e-3:
                 skipped += 1
                 continue
 
@@ -729,6 +741,11 @@ def load_structures(file_path: Path) -> bool:
         # report the error but keep them rather than reporting a clean cancel.
         fatal_error = exc
 
+    skipped_note = (
+        f"{skipped_contours} contour(s) could not be rasterised and were skipped "
+        "(missing or off-grid slice, tilted plane, or malformed coordinates). "
+        "Check that the complete reference series is available."
+    )
     if imported_count == 0:
         if fatal_error:
             message = f"Unable to convert RT Structure contours: {fatal_error}"
@@ -738,10 +755,14 @@ def load_structures(file_path: Path) -> bool:
             message = f"No structures could be written. {write_errors[0]}"
         else:
             message = "No contour masks were generated from this RT Structure Set."
+        if skipped_contours:
+            message += " " + skipped_note
         show_message_box(message, "Error", "ERROR")
         return False
 
     notes = []
+    if not frame_uid:
+        notes.append("Missing FrameOfReferenceUID. Structures kept in patient coordinates without CT registration")
     if fatal_error:
         notes.append(f"import stopped early: {fatal_error}")
     if failed_names:
@@ -755,10 +776,7 @@ def load_structures(file_path: Path) -> bool:
             f"{', '.join(empty_names[:5])}"
         )
     if skipped_contours:
-        notes.append(
-            f"{skipped_contours} contour(s) could not be rasterised and were skipped "
-            "(outside the slice range, tilted across planes, or malformed coordinates)"
-        )
+        notes.append(skipped_note)
     if notes:
         show_message_box(
             f"Imported {imported_count} structure(s). " + ". ".join(notes) + ".",

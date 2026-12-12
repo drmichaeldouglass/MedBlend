@@ -27,22 +27,15 @@ DEFAULT_DOSE_INTENSITY = 5.0
 def dose_grid_spacing(dataset: pydicom.Dataset, plane_count: int | None = None) -> tuple[list[float], float]:
     """Return ``([slice, row, col] spacing in mm, signed slice step)``.
 
-    Every scalar goes through ``float_or``/``positive_float_or``: DICOM Type 2
-    attributes such as ``SliceThickness`` are routinely present but empty, and
-    a bare ``float(None)`` would raise straight out of the operator as an
-    unhandled traceback. The sign of the slice step is kept separately because
-    ``GridFrameOffsetVector`` may run opposite to the slice normal.
+    SliceThickness can be empty. In-plane spacing is essential for registration.
     """
-
-    pixel_spacing = getattr(dataset, "PixelSpacing", None)
-    if pixel_spacing is None:
-        pixel_spacing = (1.0, 1.0)
     try:
-        row, col = pixel_spacing
-    except (TypeError, ValueError) as exc:
+        row, col = getattr(dataset, "PixelSpacing", None)
+        row_spacing, col_spacing = float(row), float(col)
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("PixelSpacing must contain row and column spacing.") from exc
-    row_spacing = positive_float_or(row, 1.0)
-    col_spacing = positive_float_or(col, 1.0)
+    if not all(np.isfinite(v) and v > 0 for v in (row_spacing, col_spacing)):
+        raise ValueError("PixelSpacing must contain two finite positive values.")
 
     raw_offsets = getattr(dataset, "GridFrameOffsetVector", None)
     try:
@@ -172,7 +165,7 @@ def load_dose(file_path: Path) -> bool:
         )
 
         # Align dose into the same scene frame used by imported CT data.
-        frame_uid = str(getattr(dataset, "FrameOfReferenceUID", ""))
+        frame_uid = str(getattr(dataset, "FrameOfReferenceUID", "") or "").strip()
         ct_obj = find_ct_anchor(frame_uid)
         aligned = False
         if ct_obj:
@@ -203,6 +196,12 @@ def load_dose(file_path: Path) -> bool:
             "will not line up with the image volume.",
             "Warning",
             "ERROR",
+        )
+
+    elif not frame_uid:
+        show_message_box(
+            "Missing FrameOfReferenceUID. Dose kept in patient coordinates without CT registration.",
+            "Warning", "ERROR",
         )
 
     dose_max = float(np.max(dose_matrix)) if dose_matrix.size else 0.0

@@ -194,6 +194,23 @@ def make_spot_control_point(
 
 
 class TestSpotGrouping:
+    def test_constant_energy_is_inherited_across_segments(self):
+        second = make_spot_control_point()
+        del second.NominalBeamEnergy
+        groups, warnings = _collect_spot_groups([
+            make_spot_control_point(energy=125), Dataset(), second, Dataset()
+        ])
+        assert not warnings
+        assert groups[0].energies == [0.125, 0.125]
+        assert groups[0].control_point_indices == [0, 2]
+
+    def test_invalid_explicit_energy_cannot_inherit(self):
+        groups, warnings = _collect_spot_groups([
+            make_spot_control_point(), Dataset(), make_spot_control_point(energy=0), Dataset()
+        ])
+        assert groups[0].control_point_indices == [0]
+        assert "NominalBeamEnergy" in warnings[0]
+
     def test_static_energy_layers_share_one_object_geometry(self):
         control_points = [
             make_spot_control_point(
@@ -344,15 +361,14 @@ class TestDoseGridSpacing:
         with pytest.raises(ValueError, match="duplicate dose plane"):
             dose_grid_spacing(self._dose(GridFrameOffsetVector=[0.0, 0.0], SliceThickness=2.0))
 
-    def test_missing_pixel_spacing_defaults_to_one_millimetre(self):
-        ds = Dataset()
-        ds.Modality = "RTDOSE"
-        spacing, _ = dose_grid_spacing(ds)
-        assert spacing == pytest.approx([1.0, 1.0, 1.0])
+    def test_missing_pixel_spacing_is_rejected(self):
+        with pytest.raises(ValueError, match="PixelSpacing"):
+            dose_grid_spacing(Dataset())
 
-    def test_zero_pixel_spacing_is_rejected(self):
-        spacing, _ = dose_grid_spacing(self._dose(PixelSpacing=[0.0, -1.0]))
-        assert spacing[1:] == pytest.approx([1.0, 1.0])
+    @pytest.mark.parametrize("spacing", [[0, 1], [1, -1], [float("nan"), 1], [1, float("inf")], [1], None])
+    def test_invalid_pixel_spacing_is_rejected(self, spacing):
+        with pytest.raises(ValueError, match="PixelSpacing"):
+            dose_grid_spacing(self._dose(PixelSpacing=spacing))
 
     def test_non_uniform_offsets_are_rejected(self):
         with pytest.raises(ValueError, match="Dose plane spacing is non-uniform"):

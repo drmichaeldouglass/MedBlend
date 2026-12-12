@@ -326,3 +326,16 @@ def test_background_error_reporting_never_calls_popup(monkeypatch, capsys):
     monkeypatch.setattr(bpy.context, "window_manager", SimpleNamespace(popup_menu=unsafe_popup))
     show_message_box("Invalid DICOM", "Error", "ERROR")
     assert "MedBlend [Error] Invalid DICOM" in capsys.readouterr().out
+
+
+def test_dose_without_frame_uid_warns_and_keeps_patient_coordinates(
+    tmp_path, captured, stub_volume_writer
+):
+    path = make_dose_dataset(tmp_path, [1, 0, 0, 0, 1, 0])
+    ds = pydicom.dcmread(path)
+    del ds.FrameOfReferenceUID
+    ds.ImagePositionPatient = [100, 200, 300]
+    ds.save_as(path)
+    assert dose_module.load_dose(path)
+    assert stub_volume_writer[0].matrix_world.translation == pytest.approx((0.1, 0.2, 0.3))
+    assert "FrameOfReferenceUID" in captured[0][1]

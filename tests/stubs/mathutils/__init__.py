@@ -40,6 +40,11 @@ class Matrix:
             m.rows[1][0], m.rows[1][1] = s, c
         return m
 
+    def determinant(self):
+        import numpy as np
+
+        return float(np.linalg.det(self.rows))
+
     def __matmul__(self, other):
         out = [[sum(self.rows[i][k] * other.rows[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
         return Matrix(out)

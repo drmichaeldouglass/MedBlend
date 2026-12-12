@@ -115,15 +115,17 @@ def test_patient_position_follows_the_beams_setup_reference():
     beam = Dataset()
     beam.ReferencedPatientSetupNumber = 2
     assert _patient_position(ds, beam) == "FFP"
-    assert _patient_position(ds) == "HFS"
+    with pytest.raises(ValueError, match="ambiguous"):
+        _patient_position(ds)
 
 
-def test_patient_position_falls_back_to_the_first_setup():
+def test_unresolved_patient_setup_reference_is_rejected():
     ds = Dataset()
     ds.PatientSetupSequence = [make_setup(1, "HFP")]
     beam = Dataset()
     beam.ReferencedPatientSetupNumber = 7
-    assert _patient_position(ds, beam) == "HFP"
+    with pytest.raises(ValueError, match="patient setup 7"):
+        _patient_position(ds, beam)
     assert _patient_position(ds, Dataset()) == "HFP"
 
 
@@ -152,6 +154,7 @@ def import_single_beam(monkeypatch, tmp_path, position):
     ds.Modality = "RTPLAN"
     ds.SOPClassUID = plan_module.RT_ION_PLAN_STORAGE_UID
     ds.IonBeamSequence = [beam]
+    ds.FrameOfReferenceUID = "1.2.3"
     ds.PatientSetupSequence = [make_setup(1, position)]
 
     created = []

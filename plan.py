@@ -14,7 +14,7 @@ from mathutils import Matrix
 from .blender_utils import add_data_fields, create_object
 from .node_groups import apply_proton_spots_geo_nodes
 from .ui_utils import show_message_box
-from .volume_utils import ct_patient_to_world, find_ct_anchor
+from .volume_utils import ct_patient_to_world, find_ct_anchor, place_relative_to_ct
 
 
 RT_ION_PLAN_STORAGE_UID = "1.2.840.10008.5.1.4.1.1.481.8"
@@ -77,6 +77,7 @@ def _as_float_list(values) -> list[float]:
 
 def _spot_control_point_data(
     control_point: pydicom.Dataset,
+    inherited_energy: float | None = None,
 ) -> tuple[list[float], list[float], float]:
     """Validate and return spot positions, weights and nominal energy.
 
@@ -114,7 +115,7 @@ def _spot_control_point_data(
                 f"contains {spot_count} spots"
             )
 
-    raw_energy = getattr(control_point, "NominalBeamEnergy", None)
+    raw_energy = getattr(control_point, "NominalBeamEnergy", inherited_energy)
     try:
         nominal_energy_mev = float(raw_energy)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -132,29 +133,21 @@ def _spot_control_point_data(
 
 
 def _patient_position(dataset: pydicom.Dataset, beam: pydicom.Dataset | None = None) -> str:
-    """Return the patient position a beam is planned in, or ``""``.
-
-    A beam names its setup through ``ReferencedPatientSetupNumber``. Plans can
-    carry more than one setup, so reading the first item for every beam gives
-    the wrong orientation to any beam that references a later one. The first
-    setup is still the fallback for a beam with no usable reference.
-    """
-
-    try:
-        setups = list(getattr(dataset, "PatientSetupSequence", None) or [])
-        if not setups:
-            return ""
-        reference = getattr(beam, "ReferencedPatientSetupNumber", None) if beam is not None else None
-        chosen = setups[0]
-        if reference not in (None, ""):
-            for setup in setups:
-                number = getattr(setup, "PatientSetupNumber", None)
-                if number not in (None, "") and int(number) == int(reference):
-                    chosen = setup
-                    break
-        return str(getattr(chosen, "PatientPosition", "") or "").strip().upper()
-    except Exception:
-        return ""
+    """Resolve one unambiguous patient orientation for this beam."""
+    setups = list(getattr(dataset, "PatientSetupSequence", None) or [])
+    reference = getattr(beam, "ReferencedPatientSetupNumber", None)
+    if reference not in (None, ""):
+        matches = [
+            setup for setup in setups
+            if str(getattr(setup, "PatientSetupNumber", "")) == str(reference)
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"patient setup {reference} is missing or duplicated")
+        setups = matches
+    positions = {str(getattr(s, "PatientPosition", "") or "").strip().upper() for s in setups}
+    if len(positions) > 1:
+        raise ValueError("ambiguous patient setup")
+    return next(iter(positions), "")
 
 
 # IEC 61217 fixed (room) axes coincide with the head-first supine patient axes
@@ -264,8 +257,14 @@ def _collect_spot_groups(
     warnings: list[str] = []
     resolved_geometry: list[_BeamGeometry | None] = []
     current_geometry = _BeamGeometry()
+    energies = []
+    energy = None
 
     for index, control_point in enumerate(control_points):
+        # Resolve every CP, including segment ends and skipped spot maps.
+        # Explicitly invalid energies must never reuse an older valid value.
+        energy = getattr(control_point, "NominalBeamEnergy", energy)
+        energies.append(energy)
         try:
             current_geometry = _control_point_geometry(control_point, current_geometry)
             resolved_geometry.append(current_geometry)
@@ -287,7 +286,7 @@ def _collect_spot_groups(
 
         control_point = control_points[index]
         try:
-            positions, weights, nominal_energy = _spot_control_point_data(control_point)
+            positions, weights, nominal_energy = _spot_control_point_data(control_point, energies[index])
         except ValueError as exc:
             warnings.append(f"control point {index} was skipped: {exc}")
             continue
@@ -393,8 +392,13 @@ def load_proton_plan(file_path: Path) -> bool:
     # through the matching CT so they follow it after the user has moved it;
     # beams have to do the same or they are left behind at the old position.
     frame_uid = str(getattr(dataset, "FrameOfReferenceUID", "") or "")
+    if not frame_uid.strip():
+        warnings.append("Missing FrameOfReferenceUID. Spots kept in patient coordinates without CT registration")
     ct_anchor = find_ct_anchor(frame_uid)
     patient_to_world = ct_patient_to_world(ct_anchor) if ct_anchor is not None else None
+    if patient_to_world is not None and patient_to_world.determinant() == 0:
+        show_message_box("Cannot register proton spots to a CT with zero scale.", "Error", "ERROR")
+        return False
 
     imported_beam_count = 0
     imported_object_count = 0
@@ -427,7 +431,11 @@ def load_proton_plan(file_path: Path) -> bool:
 
         # Gantry and couch angles are room angles, so the patient's setup
         # decides which way round the room sits in patient coordinates.
-        patient_position = _patient_position(dataset, beam)
+        try:
+            patient_position = _patient_position(dataset, beam)
+        except ValueError as exc:
+            warnings.append(f"Beam {beam_index} skipped: {exc}")
+            continue
         patient_setup = None
         if is_supported_setup(patient_position):
             patient_setup = setup_rotation(patient_position)
@@ -472,9 +480,10 @@ def load_proton_plan(file_path: Path) -> bool:
 
             obj = create_object(mesh, mesh.name)
             beam_matrix = _beam_world_matrix_from_geometry(group.geometry, patient_setup)
-            obj.matrix_world = (
-                beam_matrix if patient_to_world is None else patient_to_world @ beam_matrix
-            )
+            if patient_to_world is None:
+                obj.matrix_world = beam_matrix
+            else:
+                place_relative_to_ct(obj, ct_anchor, patient_to_world, beam_matrix)
             obj["medblend_beam_number"] = beam_number
             obj["medblend_control_point_indices"] = group.control_point_indices
             if beam_name:
@@ -498,7 +507,7 @@ def load_proton_plan(file_path: Path) -> bool:
 
     if imported_beam_count == 0:
         show_message_box(
-            "No proton beam spot data could be imported from this RT Ion plan.",
+            "No proton beam spot data could be imported from this RT Ion plan. " + "; ".join(warnings[:3]),
             "Error",
             "ERROR",
         )
