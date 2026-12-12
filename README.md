@@ -107,7 +107,7 @@ A multi-beam sum requires beam metersets from a single fraction group. A single 
 
 Choose **Load Proton Plan** and open the RT Ion Plan file. Static energy layers with the same geometry share an object. Stepped or arc segments with different geometry appear as separate objects. Select a spot object and adjust **Spot Size** in its Geometry Nodes modifier to make the pattern easier to see. At the default scale, the heaviest spot in the plan has a radius of 1.3 mm. The [proton phantom example](#example-imports) shows the spots together with CT and dose.
 
-The proton importer assumes head-first supine orientation and warns about other positions. It skips non-proton ion beams. If geometry changes during an irradiation segment, the spots are displayed at that segment’s starting geometry and MedBlend reports a warning.
+The proton importer supports the eight axial patient positions. It skips beams with unresolved or ambiguous setup references. It skips non-proton ion beams. If geometry changes during an irradiation segment, the spots are displayed at that segment’s starting geometry and MedBlend reports a warning.
 
 ### Save and move the scene
 
@@ -232,7 +232,9 @@ Upload the archive produced by `extension build` to the Blender Extensions platf
   before image or structure import. MedBlend rejects these stacks to prevent
   distorted anatomy. Oblique stacks without shear remain supported.
 - Contours are rasterised using an even-odd point-in-polygon test sampled at voxel centres, so a structure boundary is resolved to the nearest voxel. Small structures relative to the CT voxel size will show that quantisation.
-- Imported CT, dose, structure, and proton spot objects are now all placed in the DICOM patient coordinate system (millimetres mapped to metres), so they co-register automatically regardless of import order. Note that the CT volume is therefore no longer centred at the world origin. If you move, rotate or scale the CT before importing dose, structures or a proton plan with the same Frame of Reference, those imports are placed relative to the CT where it now sits. Objects already in the scene are not moved with it, so parent them to the CT if you want them to follow later moves.
+- Imported CT, dose, structure, and proton spot objects are now all placed in the DICOM patient coordinate system (millimetres mapped to metres), so they co-register automatically regardless of import order. Note that the CT volume is therefore no longer centred at the world origin. If you move, rotate or scale the CT before importing dose, structures or a proton plan with the same Frame of Reference, those imports are placed relative to the CT where it now sits. Automatic CT registration requires a matching Frame of Reference UID. Without that identifier, imported dose, structures and proton spots stay in patient coordinates. When non-uniform scaling and an oblique orientation require shear, MedBlend parents the new object to the CT to preserve the transform. These objects follow later CT moves. Other unparented objects remain stationary.
+- RT Structure Set contours more than 0.001 mm from a reconstructed plane are skipped with a warning. Supply the complete reference image series if planes are missing. Contour-only reconstruction tries up to 64 subdivisions of the smallest observed gap, with a maximum of 8192 intervals.
+- RT Dose requires two finite positive PixelSpacing values.
 - Proton beam orientation (gantry and couch rotation) follows the plan's patient position for head-first and feet-first supine, prone and decubitus setups, the same as photon plans. Any other patient position is placed as head-first supine (HFS) and a warning is shown.
 - Gantry pitch and table-top pitch/roll are not yet applied to proton spot geometry.
 - If the bundled dependency is missing from the installed package, MedBlend will fail to load. Reinstall using the official extension archive and ensure the `wheels/` directory is included.

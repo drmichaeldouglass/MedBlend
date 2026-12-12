@@ -181,11 +181,11 @@ class TestFindCtAnchor:
         # Falling back to an unrelated CT would silently misregister the dose.
         assert find_ct_anchor("b") is None
 
-    def test_blank_frame_uid_uses_most_recent_ct(self):
+    def test_blank_frame_uid_never_selects_a_ct(self):
         first = FakeObject(medblend_is_ct=True, medblend_frame_of_reference_uid="a")
         second = FakeObject(medblend_is_ct=True, medblend_frame_of_reference_uid="b")
         bpy.data.objects.extend([first, second])
-        assert find_ct_anchor("") is second
+        assert find_ct_anchor("") is None
 
     def test_ignores_non_ct_objects(self):
         bpy.data.objects.append(FakeObject())
@@ -194,21 +194,21 @@ class TestFindCtAnchor:
     def test_highest_import_index_wins_over_name_order(self):
         # bpy.data.objects is ordered by name, and "CT_10" sorts before "CT_9",
         # so name order is not import order once past nine imports.
-        newest = FakeObject(medblend_is_ct=True, **{CT_IMPORT_INDEX_KEY: 10})
-        older = FakeObject(medblend_is_ct=True, **{CT_IMPORT_INDEX_KEY: 9})
+        newest = FakeObject(medblend_is_ct=True, medblend_frame_of_reference_uid="a", **{CT_IMPORT_INDEX_KEY: 10})
+        older = FakeObject(medblend_is_ct=True, medblend_frame_of_reference_uid="a", **{CT_IMPORT_INDEX_KEY: 9})
         bpy.data.objects.extend([newest, older])
-        assert find_ct_anchor("") is newest
+        assert find_ct_anchor("a") is newest
 
     def test_indexed_ct_beats_an_untagged_one(self):
-        untagged = FakeObject(medblend_is_ct=True)
-        indexed = FakeObject(medblend_is_ct=True, **{CT_IMPORT_INDEX_KEY: 1})
+        untagged = FakeObject(medblend_is_ct=True, medblend_frame_of_reference_uid="a")
+        indexed = FakeObject(medblend_is_ct=True, medblend_frame_of_reference_uid="a", **{CT_IMPORT_INDEX_KEY: 1})
         bpy.data.objects.extend([indexed, untagged])
-        assert find_ct_anchor("") is indexed
+        assert find_ct_anchor("a") is indexed
 
     def test_unreadable_index_does_not_raise(self):
-        broken = FakeObject(medblend_is_ct=True, **{CT_IMPORT_INDEX_KEY: "not a number"})
+        broken = FakeObject(medblend_is_ct=True, medblend_frame_of_reference_uid="a", **{CT_IMPORT_INDEX_KEY: "not a number"})
         bpy.data.objects.append(broken)
-        assert find_ct_anchor("") is broken
+        assert find_ct_anchor("a") is broken
 
 
 class TestCtImportIndex:

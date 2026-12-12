@@ -550,3 +550,41 @@ def test_multiple_roi_frames_are_rejected_before_rasterising():
     structure.StructureSetROISequence[0].ReferencedFrameOfReferenceUID = "1.2.3"
     with pytest.raises(ValueError, match="multiple frames of reference"):
         _get_structure_frame_uid(structure)
+
+
+@pytest.mark.parametrize("gap", [2, 10])
+def test_missing_plane_cannot_erase_neighbour(gap):
+    structure = make_structure_set()
+    for z, contour in enumerate(structure.ROIContourSequence[0].ContourSequence):
+        contour.ContourData[2::3] = [float(z)] * 4
+    geometry = _build_geometry([make_slice(z, rows=16, cols=16) for z in (0, gap)])
+    _, mask, _, skipped = next(iter_roi_masks(structure, geometry))
+    assert skipped == 1
+    assert mask[0].any() and not mask[1].any()
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_orientation_mismatch_is_independent_of_input_order(reverse):
+    slices = [make_slice(0), make_slice(2)]
+    slices[0].ImageOrientationPatient = [0, 1, 0, -1, 0, 0]
+    if reverse:
+        slices.reverse()
+    with pytest.raises(ValueError, match="inconsistent ImageOrientationPatient"):
+        _build_geometry(slices)
+
+
+def test_sparse_planes_can_all_be_multiples_of_an_unobserved_gap():
+    from copy import deepcopy
+
+    structure = make_structure_set()
+    contours = structure.ROIContourSequence[0].ContourSequence
+    contours.append(deepcopy(contours[-1]))
+    for z, contour in zip([0, 4, 10], contours, strict=True):
+        contour.ContourData[2::3] = [float(z)] * 4
+    geometry = _build_geometry_from_contours(structure)
+    assert geometry["spacing"][0] == pytest.approx(2)
+    _, mask, _, skipped = next(iter_roi_masks(structure, geometry))
+    assert skipped == 0
+    occupied = np.flatnonzero(mask.any(axis=(1, 2)))
+    positions = geometry["origin"][2] + geometry["vdb_basis"][2, 0] * occupied
+    np.testing.assert_allclose(sorted(positions), [0, 4, 10])

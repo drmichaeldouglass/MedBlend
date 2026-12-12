@@ -250,11 +250,12 @@ def find_ct_anchor(frame_uid: str) -> Optional[bpy.types.Object]:
     ("CT_10" precedes "CT_9"), so the recorded import index decides instead.
     """
 
-    ct_candidates = [obj for obj in bpy.context.scene.objects if obj.get("medblend_is_ct")]
-    if frame_uid:
-        ct_candidates = [
-            obj for obj in ct_candidates if obj.get("medblend_frame_of_reference_uid", "") == frame_uid
-        ]
+    if not frame_uid or not frame_uid.strip():
+        return None
+    ct_candidates = [
+        obj for obj in bpy.context.scene.objects
+        if obj.get("medblend_is_ct") and obj.get("medblend_frame_of_reference_uid") == frame_uid
+    ]
     if not ct_candidates:
         return None
 
@@ -355,6 +356,26 @@ def ct_patient_to_world(ct_obj: bpy.types.Object) -> Optional[Matrix]:
         return None
 
 
+def place_relative_to_ct(obj, ct_obj, patient_to_world, local_to_patient):
+    """Preserve shear when a scaled CT and an oblique import have different axes."""
+    world = patient_to_world @ local_to_patient
+    axes = np.array([list(row)[:3] for row in world][:3], dtype=float)
+    lengths = np.linalg.norm(axes, axis=0)
+    if not np.all(np.isfinite(lengths)) or np.linalg.det(axes) == 0:
+        raise ValueError("Degenerate CT registration transform")
+    directions = axes / lengths
+    if np.allclose(directions.T @ directions, np.eye(3), atol=1e-6):
+        obj.matrix_world = world
+        return
+
+    # Blender decomposes matrix_world into translation, rotation and scale.
+    # Keep the full affine part in the parent inverse, as for photon beams.
+    inverse = ct_obj.matrix_world.inverted() @ patient_to_world
+    obj.parent = ct_obj
+    obj.matrix_parent_inverse = inverse
+    obj.matrix_basis = local_to_patient
+
+
 def align_object_to_ct_frame(
     obj: bpy.types.Object,
     ct_obj: bpy.types.Object,
@@ -378,7 +399,7 @@ def align_object_to_ct_frame(
         # the basis directions with the millimetre scale cancelled.
         linear = source_basis @ np.diag(1.0 / source_spacing)
         local_to_patient = _affine_matrix(linear, source_origin / 1000.0)
-        obj.matrix_world = patient_to_world @ local_to_patient
+        place_relative_to_ct(obj, ct_obj, patient_to_world, local_to_patient)
     except Exception:
         return False
 
