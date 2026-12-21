@@ -71,7 +71,7 @@ GitHub Actions artifacts expire. If the build download has expired, check the re
 | **Load DICOM Structures** | RT Structure Set (RTSTRUCT) | A separate volume for each imported ROI, coloured from the structure set. |
 | **Load DICOM Dose** | RT Dose (RTDOSE) | A dose volume. The object’s custom properties record its maximum dose and the DICOM dose units. |
 | **Load Photon Plan** | Conventional photon RT Plan (RTPLAN) | A collection for each imported beam, containing animated MLC leaves and jaws. [View the playback example](#play-a-photon-plan). |
-| **Load Proton Plan** | Scanned proton RT Ion Plan | Spot spheres grouped by beam geometry. The sphere radius represents relative spot weight, with a common scale across the plan. |
+| **Load Proton Plan** | Scanned proton RT Ion Plan | Spot spheres grouped by beam geometry. The sphere radius represents spot meterset, with a common scale across the plan. Comparing beams requires a beam meterset for every proton beam; otherwise raw weights are shown with a warning. |
 
 ### Play a photon plan
 
@@ -230,7 +230,8 @@ Upload the archive produced by `extension build` to the Blender Extensions platf
 - CT/MR stacks with sideways displacement between slice origins (shear, as in
   some gantry-tilted acquisitions) must be resampled onto an orthogonal grid
   before image or structure import. MedBlend rejects these stacks to prevent
-  distorted anatomy. Oblique stacks without shear remain supported.
+  distorted anatomy. Oblique stacks without shear remain supported. Deviations
+  of up to 0.05 mm are treated as coordinate rounding and accepted.
 - Contours are rasterised using an even-odd point-in-polygon test sampled at voxel centres, so a structure boundary is resolved to the nearest voxel. Small structures relative to the CT voxel size will show that quantisation.
 - Imported CT, dose, structure, and proton spot objects are now all placed in the DICOM patient coordinate system (millimetres mapped to metres), so they co-register automatically regardless of import order. Note that the CT volume is therefore no longer centred at the world origin. If you move, rotate or scale the CT before importing dose, structures or a proton plan with the same Frame of Reference, those imports are placed relative to the CT where it now sits. Automatic CT registration requires a matching Frame of Reference UID. Without that identifier, imported dose, structures and proton spots stay in patient coordinates. When non-uniform scaling and an oblique orientation require shear, MedBlend parents the new object to the CT to preserve the transform. These objects follow later CT moves. Other unparented objects remain stationary.
 - RT Structure Set contours more than 0.001 mm from a reconstructed plane are skipped with a warning. Supply the complete reference image series if planes are missing. Contour-only reconstruction tries up to 64 subdivisions of the smallest observed gap, with a maximum of 8192 intervals.

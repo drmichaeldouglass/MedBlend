@@ -7,7 +7,13 @@ from pathlib import Path
 import numpy as np
 import pydicom
 
-from .dicom_util import image_orientation_axes, is_dose_file, positive_float_or
+from .dicom_util import (
+    POSITION_TOLERANCE_MM,
+    image_orientation_axes,
+    is_dose_file,
+    positive_float_or,
+    uniform_step,
+)
 from .node_groups import apply_dicom_shader
 from .ui_utils import show_message_box
 from .volume_utils import (
@@ -60,8 +66,8 @@ def dose_grid_spacing(dataset: pydicom.Dataset, plane_count: int | None = None) 
         if np.any(np.sign(offset_deltas) != np.sign(offset_deltas[0])):
             raise ValueError("GridFrameOffsetVector is not monotonic.")
 
-        signed_slice_step = float(np.median(offset_deltas))
-        if not np.allclose(offset_deltas, signed_slice_step, rtol=1e-4, atol=1e-3):
+        signed_slice_step = uniform_step(offsets)
+        if signed_slice_step is None:
             spacing_text = ", ".join(f"{value:.3g}" for value in offset_deltas[:6])
             if len(offset_deltas) > 6:
                 spacing_text += ", ..."
@@ -75,6 +81,34 @@ def dose_grid_spacing(dataset: pydicom.Dataset, plane_count: int | None = None) 
         signed_slice_step = slice_spacing
 
     return [slice_spacing, row_spacing, col_spacing], signed_slice_step
+
+
+def dose_slice_direction(dataset: pydicom.Dataset, normal_dir, signed_slice_step: float) -> np.ndarray:
+    """Return the patient-space unit vector from one dose plane to the next.
+
+    ``GridFrameOffsetVector`` normally holds offsets along the slice normal,
+    starting at zero. Transverse grids may instead list the patient z
+    coordinate of every plane, recognisable by a non-zero first value equal to
+    the z of ``ImagePositionPatient``. Those run along patient z whichever way
+    the normal points, so stepping along a normal facing -z mirrors the dose.
+    """
+
+    normal_dir = np.asarray(normal_dir, dtype=float)
+    direction = normal_dir if signed_slice_step >= 0 else -normal_dir
+    raw_offsets = getattr(dataset, "GridFrameOffsetVector", None)
+    if raw_offsets is None:
+        return direction
+    offsets = np.atleast_1d(np.asarray(raw_offsets, dtype=float))
+    if offsets.size < 2:
+        return direction
+
+    first = float(offsets[0])
+    origin_z = float(dataset.ImagePositionPatient[2])
+    is_transverse = abs(normal_dir[2]) > 1.0 - 1e-6
+    is_patient_z = abs(first) > 1e-6 and abs(first - origin_z) <= POSITION_TOLERANCE_MM
+    if is_transverse and is_patient_z and normal_dir[2] < 0:
+        return -direction
+    return direction
 
 
 def dose_grid_scaling(dataset: pydicom.Dataset) -> float:
@@ -155,7 +189,7 @@ def load_dose(file_path: Path) -> bool:
 
         row_axis_dir = col_dir
         col_axis_dir = row_dir
-        slice_axis_dir = normal_dir * (1.0 if signed_slice_step >= 0 else -1.0)
+        slice_axis_dir = dose_slice_direction(dataset, normal_dir, signed_slice_step)
         dose_basis = np.column_stack(
             (
                 slice_axis_dir * slice_spacing,

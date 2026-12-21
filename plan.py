@@ -183,6 +183,46 @@ def _radiation_type(beam: pydicom.Dataset) -> str:
     return str(getattr(beam, "RadiationType", "") or "").strip().upper()
 
 
+def _beam_weight_scales(
+    dataset: pydicom.Dataset, beams: list[pydicom.Dataset]
+) -> list[float] | None:
+    """Return the factor turning each beam's spot weights into its meterset.
+
+    Spot weights are only relative to their own beam's
+    FinalCumulativeMetersetWeight, so they compare between beams only once
+    scaled by BeamMeterset. Returns ``None`` unless that is known, in the same
+    unit, for every beam: scaling just some of them would be misleading.
+    """
+
+    try:
+        metersets: dict[int, float] = {}
+        for group in getattr(dataset, "FractionGroupSequence", None) or []:
+            for reference in getattr(group, "ReferencedBeamSequence", None) or []:
+                raw_meterset = getattr(reference, "BeamMeterset", None)
+                if raw_meterset in (None, ""):
+                    continue
+                number = int(reference.ReferencedBeamNumber)
+                meterset = _finite_float(raw_meterset, "BeamMeterset")
+                if metersets.setdefault(number, meterset) != meterset:
+                    return None
+
+        if len({str(getattr(beam, "PrimaryDosimeterUnit", "") or "MU") for beam in beams}) > 1:
+            return None
+        scales = []
+        for beam in beams:
+            meterset = metersets[int(beam.BeamNumber)]
+            final = _finite_float(
+                getattr(beam, "FinalCumulativeMetersetWeight", None),
+                "FinalCumulativeMetersetWeight",
+            )
+            if meterset <= 0 or final <= 0:
+                return None
+            scales.append(meterset / final)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return scales
+
+
 def _finite_float(value, attribute_name: str) -> float:
     try:
         result = float(value)
@@ -405,6 +445,17 @@ def load_proton_plan(file_path: Path) -> bool:
     spot_objects = []
     max_spot_weight = 0.0
 
+    proton_indices = [
+        index for index, beam in enumerate(ion_beams) if _radiation_type(beam) in ("", "PROTON")
+    ]
+    scales = _beam_weight_scales(dataset, [ion_beams[index] for index in proton_indices])
+    weight_scales = dict(zip(proton_indices, scales, strict=True)) if scales else {}
+    if scales is None and len(proton_indices) > 1:
+        warnings.append(
+            "Beam metersets are missing or inconsistent, so spot sizes and colours "
+            "are not comparable between beams"
+        )
+
     for beam_index, beam in enumerate(ion_beams):
         radiation_type = _radiation_type(beam)
         if radiation_type and radiation_type != "PROTON":
@@ -454,8 +505,10 @@ def load_proton_plan(file_path: Path) -> bool:
                 f"Beam {beam_index} has an invalid BeamNumber; index {beam_index} was used."
             )
         imported_group_count = 0
+        weight_scale = weight_scales.get(beam_index, 1.0)
         for group_index, group in enumerate(spot_groups):
-            count = len(group.weights)
+            spot_weights = [weight * weight_scale for weight in group.weights]
+            count = len(spot_weights)
             suffix = "" if len(spot_groups) == 1 else f"_{group_index}"
             mesh = bpy.data.meshes.new(name=f"proton_spots_{beam_index}{suffix}")
             # Add the vertices before the attribute layers so each layer is
@@ -466,7 +519,7 @@ def load_proton_plan(file_path: Path) -> bool:
             mesh.attributes["spot_x"].data.foreach_set("value", group.x_vals)
             mesh.attributes["spot_y"].data.foreach_set("value", group.y_vals)
             mesh.attributes["spot_E"].data.foreach_set("value", group.energies)
-            mesh.attributes["spot_weight"].data.foreach_set("value", group.weights)
+            mesh.attributes["spot_weight"].data.foreach_set("value", spot_weights)
             coords = [0.0] * (count * 3)
             coords[::3] = [0.01 * row for row in range(count)]
             mesh.vertices.foreach_set("co", coords)
@@ -489,7 +542,7 @@ def load_proton_plan(file_path: Path) -> bool:
             if beam_name:
                 obj["medblend_beam_name"] = beam_name
             spot_objects.append(obj)
-            max_spot_weight = max(max_spot_weight, *group.weights)
+            max_spot_weight = max(max_spot_weight, *spot_weights)
             imported_group_count += 1
             imported_object_count += 1
 
