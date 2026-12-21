@@ -33,7 +33,7 @@ The extension package includes the `pydicom` wheel declared in `blender_manifest
 
 ## Installation
 
-Use **Blender 5.0 or newer**. For photon MLC animation, choose **MedBlend 2.1.0 or newer**. Cumulative photon fluence is available in **2.2.0**. The 2.0.0 package includes the proton importer. Blender installs the bundled Python dependency when you install the extension.
+Use **Blender 5.0 or newer**. For photon MLC animation, choose **MedBlend 2.1.0 or newer**. Cumulative photon fluence is available from **2.2.0**. Study folder import, isodose surfaces, slice planes, structure meshes and PET need **2.3.0**. The 2.0.0 package includes the proton importer. Blender installs the bundled Python dependency when you install the extension.
 
 ### Get the extension ZIP
 
@@ -239,7 +239,7 @@ To build an installable ZIP from source, open a terminal in the directory contai
 ```bash
 blender --command extension validate .
 blender --command extension build --source-dir . --output-dir dist
-blender --command extension validate dist/medblend-2.2.0.zip
+blender --command extension validate dist/medblend-2.3.0.zip
 ```
 
 Upload the archive produced by `extension build` to the Blender Extensions platform. Do not upload the repository or GitHub's generated source archive. GitHub Actions runs the unit tests and builds and validates the extension package for every push and pull request.
