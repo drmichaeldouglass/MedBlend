@@ -161,18 +161,22 @@ with tempfile.TemporaryDirectory() as folder:
         img.pixels.foreach_get(data)
         return data
 
-    middle = pixels(plane)
+    # The target is bright and away from the middle slice shown at first.
+    ct = read_volume_array(image)[0]
+    target_slice = int(np.unravel_index(np.argmax(ct), ct.shape)[plane.medblend_slice.axis])
+    plane.medblend_slice.index = target_slice
+    target = pixels(plane)
     plane.medblend_slice.index = 1
     edge = pixels(plane)
-    assert np.abs(middle - edge).max() > 0.2
+    assert np.abs(target - edge).max() > 0.2
     name, scene = plane.name, folder / "scene" / "scan.blend"
     scene.parent.mkdir()
     bpy.ops.wm.save_as_mainfile(filepath=str(scene))
     bpy.ops.wm.open_mainfile(filepath=str(scene))
     plane = bpy.data.objects[name]
     np.testing.assert_allclose(pixels(plane), edge, atol=1e-6)
-    plane.medblend_slice.index = 12
-    assert np.abs(pixels(plane) - edge).max() > 0.2
+    plane.medblend_slice.index = target_slice
+    np.testing.assert_allclose(pixels(plane), target, atol=1e-6)
 
     # Cleanup: only MedBlend's own, unused files go, and only once saved.
     vdb_dir = scene.parent / "scan_vdb"
