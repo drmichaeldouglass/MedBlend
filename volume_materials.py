@@ -9,6 +9,7 @@ import bpy
 from . import presets as preset_lib
 from .presets import FIT_AUTO, VolumePreset
 from .ui_utils import show_message_box
+from .volume_utils import volume_kind
 
 #: Blender truncates datablock names past this length, so a cache lookup on a
 #: truncated name would never match and every apply would build a new copy.
@@ -354,6 +355,12 @@ def apply_volume_preset(
 
     if obj is None or getattr(obj, "type", None) != "VOLUME":
         return fail("Select an imported image volume before applying a preset.")
+
+    # An intensity preset means nothing for these, and would replace the
+    # material showing their dose or ROI colour.
+    kind = volume_kind(obj)
+    if kind in ("DOSE", "STRUCTURE", "FLUENCE"):
+        return fail(f"'{obj.name}' is a {kind.lower()} volume; presets are for images.")
 
     intensity_min, intensity_max = volume_intensity_range(obj)
     window = preset_lib.resolve_window(

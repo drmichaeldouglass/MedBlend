@@ -75,6 +75,15 @@ class types:
     class Material(_Base):
         pass
 
+    class UIList(_Base):
+        pass
+
+    class Image(_Base):
+        pass
+
+    class Collection(_Base):
+        pass
+
     class Scene(_Base):
         pass
 

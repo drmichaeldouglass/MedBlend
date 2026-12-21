@@ -23,7 +23,11 @@ _ANGLES = (
     ("BeamLimitingDeviceAngle", "BeamLimitingDeviceRotationDirection", "CC"),
     ("PatientSupportAngle", "PatientSupportRotationDirection", "CC"),
 )
-_DEVICE_AXES = {"MLCX": 0, "MLCY": 1, "X": 0, "Y": 1, "ASYMX": 0, "ASYMY": 1}
+# Dual-layer collimators such as Halcyon's describe each layer as its own MLC.
+_DEVICE_AXES = {
+    "MLCX": 0, "MLCX1": 0, "MLCX2": 0, "MLCY": 1, "MLCY1": 1, "MLCY2": 1,
+    "X": 0, "Y": 1, "ASYMX": 0, "ASYMY": 1,
+}
 
 
 @dataclass(frozen=True)
@@ -88,9 +92,10 @@ def _devices(beam, warnings):
         else:
             if distance is None:
                 # Distinct schematic planes keep the jaws and MLCs visible.
-                fraction = {"MLCX": 0.5, "MLCY": 0.52}.get(
-                    kind, 0.4 + 0.03 * _DEVICE_AXES[kind]
-                )
+                fraction = {
+                    "MLCX": 0.5, "MLCX1": 0.5, "MLCX2": 0.48,
+                    "MLCY": 0.52, "MLCY1": 0.52, "MLCY2": 0.54,
+                }.get(kind, 0.4 + 0.03 * _DEVICE_AXES[kind])
                 distance = sad * fraction
                 warnings.append(
                     f"{kind} displayed at an assumed source distance of {distance:g} mm"

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Collection, Sequence
 
+import bpy
 import numpy as np
 import pydicom
 
@@ -17,10 +19,14 @@ from .dicom_util import (
     uniform_step,
     validate_slice_positions,
 )
+from .multiframe import expand_frames, select_volume
 from .node_groups import apply_structure_material
 from .presets import srgb_to_linear
+from .progress import progress
+from .surfaces import extract_surface, new_mesh, smooth_surface, surface_material
 from .ui_utils import show_message_box
 from .volume_utils import (
+    _link_object_to_context_collection,
     align_object_to_ct_frame,
     find_ct_anchor,
     set_object_patient_transform,
@@ -34,11 +40,67 @@ from .volume_utils import (
 CONTOUR_TOLERANCE_MM = 0.1
 
 
+#: How structures are represented in the scene.
+VOLUME, MESH, BOTH = "VOLUME", "MESH", "BOTH"
+
+#: Smoothing passes that hide voxel steps without losing small structures.
+DEFAULT_SMOOTHING = 10
+
+#: ROI types that are not anatomy or targets, left unticked by default.
+_HELPER_ROI_TYPES = {"SUPPORT", "MARKER", "REGISTRATION", "ISOCENTER", "FIXATION", "CONTROL"}
+
+#: Colour for a mesh whose ROI has no display colour.
+_DEFAULT_MESH_COLOR = (0.8, 0.8, 0.8, 1.0)
+
+
+def _roi_number(dataset, attribute: str) -> int:
+    return int(float_or(getattr(dataset, attribute, -1), -1))
+
+
+def list_structures(dicom_structure: pydicom.Dataset) -> list[dict]:
+    """Describe the ROIs that have contours, for the user to choose from."""
+
+    names = {
+        _roi_number(roi, "ROINumber"): str(getattr(roi, "ROIName", "") or "")
+        for roi in getattr(dicom_structure, "StructureSetROISequence", None) or []
+    }
+    types = {
+        _roi_number(item, "ReferencedROINumber"): str(
+            getattr(item, "RTROIInterpretedType", "") or ""
+        ).upper()
+        for item in getattr(dicom_structure, "RTROIObservationsSequence", None) or []
+    }
+    found = []
+    for roi_contour in getattr(dicom_structure, "ROIContourSequence", None) or []:
+        if not getattr(roi_contour, "ContourSequence", None):
+            continue
+        number = _roi_number(roi_contour, "ReferencedROINumber")
+        roi_type = types.get(number, "")
+        found.append(
+            {
+                "number": number,
+                "name": names.get(number) or f"ROI_{number}",
+                "type": roi_type,
+                "selected": roi_type not in _HELPER_ROI_TYPES,
+            }
+        )
+    return found
+
+
 def _contour_tolerance(slice_spacing: float) -> float:
     return min(CONTOUR_TOLERANCE_MM, 0.25 * slice_spacing)
 
 
-def _load_reference_image_slices(directory_path: Path, dicom_structure: pydicom.Dataset) -> list[pydicom.Dataset]:
+def _load_reference_image_slices(
+    directory_path: Path,
+    dicom_structure: pydicom.Dataset,
+    paths: Sequence[Path] | None = None,
+) -> list[pydicom.Dataset]:
+    """Read the headers of the images the structures were drawn on.
+
+    They are looked for in ``directory_path`` unless ``paths`` lists them.
+    """
+
     referenced_series_uids: set[str] = set()
     referenced_sop_uids: set[str] = set()
 
@@ -75,7 +137,7 @@ def _load_reference_image_slices(directory_path: Path, dicom_structure: pydicom.
     frame_uid = _get_structure_frame_uid(dicom_structure)
     candidates: list[pydicom.Dataset] = []
     seen_sop_uids: set[str] = set()
-    for file_path in sorted(directory_path.iterdir()):
+    for file_path in sorted(directory_path.iterdir()) if paths is None else paths:
         if not file_path.is_file():
             continue
         try:
@@ -88,7 +150,12 @@ def _load_reference_image_slices(directory_path: Path, dicom_structure: pydicom.
         if frame_uid and image_frame and image_frame != frame_uid:
             continue
         sop_uid = str(getattr(ds, "SOPInstanceUID", ""))
-        if not hasattr(ds, "ImagePositionPatient") or not hasattr(ds, "ImageOrientationPatient"):
+        frames = [
+            frame
+            for frame in expand_frames(ds)
+            if hasattr(frame, "ImagePositionPatient") and hasattr(frame, "ImageOrientationPatient")
+        ]
+        if not frames:
             continue
         # Copies of the same slice (``IMG1.dcm`` and ``IMG1 (1).dcm``) would
         # otherwise inflate the slice count and allocate a mask grid deeper
@@ -97,7 +164,7 @@ def _load_reference_image_slices(directory_path: Path, dicom_structure: pydicom.
             if sop_uid in seen_sop_uids:
                 continue
             seen_sop_uids.add(sop_uid)
-        candidates.append(ds)
+        candidates.extend(frames)
 
     if len(referenced_series_uids) > 1:
         raise ValueError(
@@ -131,6 +198,9 @@ def _load_reference_image_slices(directory_path: Path, dicom_structure: pydicom.
             ]
         return []
 
+    # A PET shares its CT's frame of reference but is rarely contoured on.
+    anatomical = [ds for ds in candidates if getattr(ds, "Modality", "") != "PT"]
+    candidates = anatomical or candidates
     series_uids = {str(getattr(ds, "SeriesInstanceUID", "")) for ds in candidates}
     if len(series_uids) > 1:
         raise ValueError(
@@ -572,7 +642,9 @@ def crop_mask_to_bounds(
     return np.ascontiguousarray(cropped), shifted_origin
 
 
-def iter_roi_masks(dicom_structure: pydicom.Dataset, geometry):
+def iter_roi_masks(
+    dicom_structure: pydicom.Dataset, geometry, roi_numbers: Collection[int] | None = None
+):
     """Yield ``(roi_name, mask, color, skipped_contours)`` one ROI at a time.
 
     Masks are produced lazily and kept as ``bool`` so only a single ROI volume
@@ -582,6 +654,8 @@ def iter_roi_masks(dicom_structure: pydicom.Dataset, geometry):
     ``mask`` is ``None`` when an ROI rasterised to nothing. Those are still
     yielded so the caller can report an ROI that was dropped entirely rather
     than letting it vanish from the import silently.
+
+    ``roi_numbers`` limits the ROIs that are rasterised; ``None`` means all.
 
     ``skipped_contours`` counts contours that could not be rasterised at all -
     including off-grid planes, tilted contours and malformed coordinates.
@@ -602,6 +676,8 @@ def iter_roi_masks(dicom_structure: pydicom.Dataset, geometry):
 
     for roi_contour in getattr(dicom_structure, "ROIContourSequence", []):
         roi_number = int(float_or(getattr(roi_contour, "ReferencedROINumber", -1), -1))
+        if roi_numbers is not None and roi_number not in roi_numbers:
+            continue
         roi_name = roi_names.get(roi_number, f"ROI_{roi_number}")
         volume_mask = np.zeros((num_slices, rows, cols), dtype=bool)
         skipped = 0
@@ -662,7 +738,43 @@ def _name_after_roi(obj, roi_name: str) -> None:
         pass
 
 
-def load_structures(file_path: Path) -> bool:
+def _place_structure(obj, ct_anchor, roi_origin, geometry) -> None:
+    if ct_anchor and align_object_to_ct_frame(
+        obj, ct_anchor, roi_origin, geometry["vdb_basis"], geometry["spacing"]
+    ):
+        return
+    set_object_patient_transform(
+        obj,
+        roi_origin,
+        geometry["slice_axis_dir"],
+        geometry["row_axis_dir"],
+        geometry["col_axis_dir"],
+    )
+
+
+def _new_structure_mesh(mask, spacing, roi_name: str, color, smoothing: int):
+    """Create the surface of a mask in the same local space as its volume."""
+
+    points, quads = extract_surface(mask, spacing, 0.5)
+    if not len(quads):
+        raise ValueError("no surface could be extracted")
+    points = smooth_surface(points, quads, smoothing)
+    mesh = new_mesh(roi_name, points, quads)
+    mesh.materials.append(
+        surface_material(f"MedBlend Surface - {roi_name}", color or _DEFAULT_MESH_COLOR)
+    )
+    obj = bpy.data.objects.new(roi_name, mesh)
+    _link_object_to_context_collection(obj)
+    return obj
+
+
+def load_structures(
+    file_path: Path,
+    roi_numbers: Collection[int] | None = None,
+    representation: str = VOLUME,
+    smoothing: int = DEFAULT_SMOOTHING,
+    reference_paths: Sequence[Path] | None = None,
+) -> bool:
     structure_file_path = Path(file_path)
     directory_path = structure_file_path.parent
 
@@ -677,7 +789,13 @@ def load_structures(file_path: Path) -> bool:
         return False
 
     try:
-        image_slices = _load_reference_image_slices(directory_path, dicom_structure)
+        if reference_paths is None:
+            image_slices = _load_reference_image_slices(directory_path, dicom_structure)
+        else:
+            image_slices = _load_reference_image_slices(
+                directory_path, dicom_structure, reference_paths
+            )
+        image_slices, _volume_count = select_volume(image_slices)
         if image_slices:
             geometry = _build_geometry(image_slices)
         else:
@@ -704,55 +822,59 @@ def load_structures(file_path: Path) -> bool:
     skipped_contours = 0
     fatal_error = None
 
+    roi_total = (
+        len(roi_numbers)
+        if roi_numbers is not None
+        else len(getattr(dicom_structure, "ROIContourSequence", None) or [])
+    )
     try:
-        roi_masks = iter_roi_masks(dicom_structure, geometry)
-        for roi_name, mask, display_color, skipped in roi_masks:
-            skipped_contours += skipped
-            if mask is None:
-                empty_names.append(roi_name)
-                continue
+        roi_masks = iter_roi_masks(dicom_structure, geometry, roi_numbers)
+        with progress(roi_total) as step:
+            for index, (roi_name, mask, display_color, skipped) in enumerate(roi_masks):
+                step(index)
+                skipped_contours += skipped
+                if mask is None:
+                    empty_names.append(roi_name)
+                    continue
 
-            # Crop before writing so each ROI only occupies its own bounding
-            # box rather than the whole CT grid.
-            cropped, roi_origin = crop_mask_to_bounds(mask, geometry)
-            del mask
+                # Crop before writing so each ROI only occupies its own bounding
+                # box rather than the whole CT grid.
+                cropped, roi_origin = crop_mask_to_bounds(mask, geometry)
+                del mask
 
-            result = write_vdb_volume(
-                cropped, spacing, f"{roi_name}.vdb", on_error=write_errors.append
-            )
-            if not result:
-                # One unwritable ROI should not discard the ones that worked.
-                failed_names.append(roi_name)
-                continue
-            _output_path, imported_obj = result
-            _name_after_roi(imported_obj, roi_name)
+                # ROIDisplayColor is an sRGB display colour; Blender wants
+                # scene-linear for both the object and its material.
+                color = _scene_linear_color(display_color) if display_color else None
+                objects = []
+                if representation in (VOLUME, BOTH):
+                    result = write_vdb_volume(
+                        cropped, spacing, f"{roi_name}.vdb", on_error=write_errors.append
+                    )
+                    if not result:
+                        # One unwritable ROI should not discard the ones that worked.
+                        failed_names.append(roi_name)
+                        continue
+                    _output_path, volume_object = result
+                    _name_after_roi(volume_object, roi_name)
+                    apply_structure_material(volume_object, roi_name, color)
+                    objects.append(volume_object)
+                if representation in (MESH, BOTH):
+                    name = roi_name if representation == MESH else f"{roi_name} mesh"
+                    try:
+                        objects.append(
+                            _new_structure_mesh(cropped, spacing, name, color, smoothing)
+                        )
+                    except Exception as exc:
+                        write_errors.append(f"{roi_name}: {exc}")
+                        failed_names.append(roi_name)
 
-            # ROIDisplayColor is an sRGB display colour; Blender wants
-            # scene-linear for both the object and its material.
-            color = _scene_linear_color(display_color) if display_color else None
-            if color:
-                imported_obj.color = color
-            imported_obj["medblend_roi_name"] = roi_name
-
-            aligned = False
-            if ct_anchor:
-                aligned = align_object_to_ct_frame(
-                    imported_obj,
-                    ct_anchor,
-                    roi_origin,
-                    geometry["vdb_basis"],
-                    spacing,
-                )
-            if not aligned:
-                set_object_patient_transform(
-                    imported_obj,
-                    roi_origin,
-                    geometry["slice_axis_dir"],
-                    geometry["row_axis_dir"],
-                    geometry["col_axis_dir"],
-                )
-            apply_structure_material(imported_obj, roi_name, color)
-            imported_count += 1
+                for obj in objects:
+                    if color:
+                        obj.color = color
+                    obj["medblend_roi_name"] = roi_name
+                    _place_structure(obj, ct_anchor, roi_origin, geometry)
+                if objects:
+                    imported_count += 1
     except Exception as exc:
         # Structures imported before the failure are already in the scene, so
         # report the error but keep them rather than reporting a clean cancel.

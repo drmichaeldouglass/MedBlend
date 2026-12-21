@@ -117,6 +117,31 @@ def _unique_path(base_dir: Path, target_name: str) -> Path:
 GENERATED_VDB_KEY = "medblend_generated_vdb"
 
 
+#: VDB files written since Blender started, including any in a custom directory.
+_session_paths: set[Path] = set()
+
+
+def session_vdb_paths() -> set[Path]:
+    return set(_session_paths)
+
+
+def volume_kind(obj) -> str:
+    """What an object MedBlend imported shows, or ``""`` for anything else."""
+
+    get = getattr(obj, "get", None)
+    if get is None:
+        return ""
+    if get("medblend_is_ct"):
+        return "IMAGE"
+    if get("medblend_dose_max") is not None:
+        return "DOSE"
+    if get("medblend_roi_name") is not None:
+        return "STRUCTURE"
+    if get("medblend_is_fluence"):
+        return "FLUENCE"
+    return ""
+
+
 def blend_vdb_dir(blend_path) -> Optional[Path]:
     """The folder kept beside a saved .blend for its generated VDB files.
 
@@ -259,12 +284,14 @@ def find_ct_anchor(frame_uid: str) -> Optional[bpy.types.Object]:
     if not ct_candidates:
         return None
 
-    def _import_order(entry) -> tuple[int, int]:
+    def _import_order(entry) -> tuple[bool, int, int]:
         position, obj = entry
+        # Plans are made on the CT or MR, so a PET only anchors on its own.
+        anatomical = obj.get("medblend_modality") != "PT"
         try:
-            return int(obj.get(CT_IMPORT_INDEX_KEY, 0)), position
+            return anatomical, int(obj.get(CT_IMPORT_INDEX_KEY, 0)), position
         except (TypeError, ValueError):
-            return 0, position
+            return anatomical, 0, position
 
     # Position breaks ties for CT objects carrying no index - volumes imported
     # by an older MedBlend, or tagged by hand.
@@ -472,6 +499,43 @@ def _import_openvdb_module():
     ) from last_exc
 
 
+#: Custom property holding the voxel count along each axis. The file only
+#: records where values differ from the background.
+GRID_SHAPE_KEY = "medblend_grid_shape"
+
+#: Most recently read grids, newest last, so moving a slice does not reload.
+_array_cache: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+_ARRAY_CACHE_SIZE = 3
+
+
+def read_volume_array(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(voxels, spacing in mm)`` of an imported volume.
+
+    The array is shared with a cache, so callers must not change it.
+    """
+
+    path = Path(bpy.path.abspath(obj.data.filepath))
+    if not path.is_file():
+        raise FileNotFoundError(f"The VDB file of '{obj.name}' is missing: {path}")
+    shape = tuple(int(size) for size in obj.get(GRID_SHAPE_KEY) or ())
+    key = (str(path), path.stat().st_mtime_ns, shape)
+    cached = _array_cache.pop(key, None)
+    if cached is None:
+        grid = _import_openvdb_module().read(str(path), "density")
+        if len(shape) != 3:
+            # Imported by an older MedBlend: cover what the file does record.
+            shape = tuple(int(high) + 1 for high in grid.evalActiveVoxelBoundingBox()[1])
+        if min(shape) < 1:
+            raise ValueError(f"'{obj.name}' holds no voxels.")
+        array = np.empty(shape, dtype=np.float32)
+        grid.copyToArray(array)
+        cached = array, np.asarray(grid.transform.voxelSize(), dtype=float) * 1000.0
+    _array_cache[key] = cached
+    while len(_array_cache) > _ARRAY_CACHE_SIZE:
+        del _array_cache[next(iter(_array_cache))]
+    return cached
+
+
 def _new_float_grid(openvdb, background: float):
     """Create a ``FloatGrid`` whose background value is ``background``.
 
@@ -569,9 +633,15 @@ def write_vdb_volume(
         )
         grid.gridClass = openvdb.GridClass.FOG_VOLUME
         grid.name = "density"
+        # Marks the file itself, so cleaning up never touches anyone else's.
+        try:
+            grid[GENERATED_VDB_KEY] = True
+        except Exception:
+            pass
 
         output_path = resolve_temp_path(target_name)
         openvdb.write(str(output_path), grid)
+        _session_paths.add(output_path.resolve())
 
         try:
             imported_obj = _import_volume_data_api(output_path)
@@ -580,6 +650,7 @@ def write_vdb_volume(
 
         try:
             imported_obj.data[GENERATED_VDB_KEY] = True
+            imported_obj[GRID_SHAPE_KEY] = [int(size) for size in voxels.shape]
             # A file written beside a saved .blend is referenced relative to
             # it, so the two can be moved together. Blender only rewrites
             # absolute paths on Save As, not on a plain save.
