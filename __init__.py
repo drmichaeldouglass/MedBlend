@@ -19,13 +19,20 @@ from .ct import load_ct_series
 from .dose import load_dose
 from .photon_plan import load_photon_plan
 from .plan import load_proton_plan
-from .structure import load_structures
+from .structure import VOLUME, load_structures
+from .tool_operators import (
+    CLASSES as TOOL_CLASSES,
+    MEDBLEND_SliceSettings,
+    _representation_enum,
+    _smoothing_prop,
+    draw_visualisation_tools,
+)
 from .volume_materials import (
     DEFAULT_DENSITY_SCALE,
     DEFAULT_EMISSION_STRENGTH,
     apply_volume_preset,
 )
-from .volume_utils import relocate_session_volumes
+from .volume_utils import relocate_session_volumes, volume_kind
 
 
 def _get_prefs(context) -> Optional[bpy.types.AddonPreferences]:
@@ -112,16 +119,19 @@ def _target_volumes(context) -> list:
     """The volume objects a preset should be applied to.
 
     Selected volumes are preferred so a preset can be pushed onto several at
-    once, falling back to the active object when nothing is selected.
+    once, falling back to the active object when nothing is selected. Dose,
+    structure and fluence volumes are left out: a preset would replace the
+    material that gives their values or colour a meaning.
     """
 
-    selected = [
-        obj for obj in getattr(context, "selected_objects", []) or [] if obj.type == "VOLUME"
-    ]
+    def accepts(obj) -> bool:
+        return obj.type == "VOLUME" and volume_kind(obj) in ("", "IMAGE")
+
+    selected = [obj for obj in getattr(context, "selected_objects", []) or [] if accepts(obj)]
     if selected:
         return selected
     active = getattr(context, "active_object", None)
-    return [active] if active is not None and active.type == "VOLUME" else []
+    return [active] if active is not None and accepts(active) else []
 
 
 class MEDBLEND_OT_Apply_Volume_Preset(bpy.types.Operator):
@@ -185,6 +195,8 @@ class MEDBLEND_PT_Main(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
+        layout.label(text="Study")
+        layout.operator("medblend.load_study", text="Load Study Folder", icon="FILE_FOLDER")
         layout.label(text="Images")
         layout.operator("medblend.load_ct", text="Load DICOM Images", icon="FILEBROWSER")
         layout.label(text="Dose")
@@ -194,6 +206,8 @@ class MEDBLEND_PT_Main(bpy.types.Panel):
         layout.label(text="Treatment Plans")
         layout.operator("medblend.load_photon", text="Load Photon Plan", icon="FILEBROWSER")
         layout.operator("medblend.load_proton", text="Load Proton Plan", icon="FILEBROWSER")
+        layout.separator()
+        draw_visualisation_tools(layout, context)
         layout.separator()
         layout.label(text="Image Volume Presets")
         settings = getattr(context.scene, "medblend_volume_preset", None)
@@ -219,6 +233,7 @@ class MEDBLEND_PT_Main(bpy.types.Panel):
             row.operator("medblend.clear_vdb_temp_dir", text="", icon="X")
         else:
             layout.label(text="Add-on preferences not available")
+        layout.operator("medblend.clean_vdb_files", text="Delete Unused Files", icon="TRASH")
 
 
 class MEDBLEND_OT_Select_Vdb_Temp_Dir(bpy.types.Operator):
@@ -286,8 +301,8 @@ def _run_import(operator, loader) -> set:
 
 class MEDBLEND_OT_Load_Ct(bpy.types.Operator, ImportHelper):
     bl_idname = "medblend.load_ct"
-    bl_label = "Load CT"
-    bl_description = "Load a CT Dataset"
+    bl_label = "Load Images"
+    bl_description = "Load a CT, MR or PET series"
     bl_options = {"REGISTER", "UNDO"}
     filter_glob: bpy.props.StringProperty(default="*", options={"HIDDEN"})
 
@@ -373,15 +388,48 @@ class MEDBLEND_OT_Load_Structures(bpy.types.Operator, ImportHelper):
     bl_options = {"REGISTER", "UNDO"}
     filter_glob: bpy.props.StringProperty(default="*", options={"HIDDEN"})
 
+    choose: bpy.props.BoolProperty(
+        name="Choose Structures",
+        description="Pick the structures to import from a list, instead of importing all of them",
+        default=True,
+    )
+    representation: _representation_enum()
+    smoothing: _smoothing_prop()
+
+    def draw(self, _context):
+        self.layout.prop(self, "choose")
+        if not self.choose:
+            self.layout.prop(self, "representation")
+            if self.representation != VOLUME:
+                self.layout.prop(self, "smoothing")
+
+    def invoke(self, context, event):
+        # Scripts call execute directly and import everything.
+        self._interactive = True
+        return super().invoke(context, event)
+
     def execute(self, _context):
-        return _run_import(self, load_structures)
+        def loader(path):
+            return load_structures(
+                path, representation=self.representation, smoothing=self.smoothing
+            )
+
+        if self.choose and getattr(self, "_interactive", False) and not bpy.app.background:
+
+            def loader(path):
+                bpy.ops.medblend.choose_structures("INVOKE_DEFAULT", filepath=str(path))
+                # The dialog does the import, and adds its own undo step.
+                return False
+
+        return _run_import(self, loader)
 
 
 #: Menu entries for File > Import. The manifest tags MedBlend as
 #: Import-Export, and Blender users reach importers through this menu at least
 #: as often as through a sidebar panel.
 _FILE_IMPORT_ENTRIES = (
-    ("medblend.load_ct", "DICOM Image Series (CT/MR)"),
+    ("medblend.load_study", "DICOM Study Folder"),
+    ("medblend.load_ct", "DICOM Image Series (CT/MR/PET)"),
     ("medblend.load_dose", "DICOM RT Dose"),
     ("medblend.load_structures", "DICOM RT Structure Set"),
     ("medblend.load_photon", "DICOM RT Plan (photon MLC and jaws)"),
@@ -406,6 +454,7 @@ def _relocate_volumes_on_save(filepath, *_args):
 
 
 classes: tuple[type, ...] = (
+    *TOOL_CLASSES,
     MEDBLEND_Preferences,
     MEDBLEND_VolumePresetSettings,
     MEDBLEND_PT_Main,
@@ -428,6 +477,8 @@ def register():
         type=MEDBLEND_VolumePresetSettings
     )
 
+    bpy.types.Object.medblend_slice = bpy.props.PointerProperty(type=MEDBLEND_SliceSettings)
+
     bpy.types.TOPBAR_MT_file_import.append(_draw_file_import_menu)
 
     if _relocate_volumes_on_save not in bpy.app.handlers.save_pre:
@@ -448,6 +499,8 @@ def unregister():
 
     if hasattr(bpy.types.Scene, "medblend_volume_preset"):
         del bpy.types.Scene.medblend_volume_preset
+    if hasattr(bpy.types.Object, "medblend_slice"):
+        del bpy.types.Object.medblend_slice
 
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

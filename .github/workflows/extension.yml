@@ -93,6 +93,12 @@ jobs:
       - name: Check image volume background in Blender
         run: '"$BLENDER" --background --python-exit-code 1 --python tests/blender_volume_background.py'
 
+      - name: Check positions in every patient orientation in Blender
+        run: '"$BLENDER" --background --python-exit-code 1 --python tests/blender_phantom.py'
+
+      - name: Check study import and visualisation tools in Blender
+        run: '"$BLENDER" --background --python-exit-code 1 --python tests/blender_tools.py'
+
       - name: Audit archive contents
         run: |
           python - <<'PY'

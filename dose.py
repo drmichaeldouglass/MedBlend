@@ -238,6 +238,9 @@ def load_dose(file_path: Path) -> bool:
             "Warning", "ERROR",
         )
 
+    if not placement_error and frame_uid:
+        # Lets slice planes pick the dose that belongs to an image.
+        dose_object["medblend_frame_of_reference_uid"] = frame_uid
     dose_max = float(np.max(dose_matrix)) if dose_matrix.size else 0.0
     dose_object["medblend_dose_max"] = dose_max
     dose_object["medblend_dose_units"] = str(getattr(dataset, "DoseUnits", "") or "")

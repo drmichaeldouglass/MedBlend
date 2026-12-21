@@ -1,8 +1,9 @@
-"""CT/MR import helpers."""
+"""CT, MR and PET import helpers."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import pydicom
@@ -15,7 +16,9 @@ from .dicom_util import (
     load_dicom_series,
     sort_slices_spatially,
 )
+from .multiframe import select_volume
 from .node_groups import apply_dicom_shader
+from .pet import suv_scaling
 from .presets import FIT_AUTO, NO_PRESET
 from .ui_utils import show_message_box
 from .volume_materials import (
@@ -37,7 +40,13 @@ def load_ct_series(
     fit_mode: str = FIT_AUTO,
     density_scale: float = DEFAULT_DENSITY_SCALE,
     emission_strength: float = DEFAULT_EMISSION_STRENGTH,
+    slice_paths: Sequence[Path] | None = None,
 ) -> bool:
+    """Import the image series ``file_path`` belongs to.
+
+    Its other slices are looked for beside it unless ``slice_paths`` lists them.
+    """
+
     try:
         selected_file = pydicom.dcmread(file_path, stop_before_pixels=True)
     except Exception as exc:
@@ -45,7 +54,7 @@ def load_ct_series(
         return False
 
     if not check_dicom_image_type(selected_file):
-        show_message_box("Selected file is not a CT or MR DICOM.", "Error", "ERROR")
+        show_message_box("Selected file is not a CT, MR or PET DICOM.", "Error", "ERROR")
         return False
 
     series_uid = getattr(selected_file, "SeriesInstanceUID", None)
@@ -54,13 +63,16 @@ def load_ct_series(
         return False
 
     try:
-        images = load_dicom_series(file_path.parent, series_uid)
+        if slice_paths is None:
+            images = load_dicom_series(file_path.parent, series_uid)
+        else:
+            images = load_dicom_series(file_path.parent, series_uid, slice_paths)
     except OSError as exc:
         show_message_box(f"Unable to read image directory: {exc}", "Error", "ERROR")
         return False
     if not images:
         show_message_box(
-            "No readable CT/MR slices for this series were found next to the selected "
+            "No readable CT, MR or PET slices for this series were found next to the selected "
             f"file. Check that the other slices of series {series_uid} are in "
             f"'{file_path.parent}'.",
             "Error",
@@ -68,6 +80,7 @@ def load_ct_series(
         )
         return False
 
+    images, volume_count = select_volume(images)
     try:
         sorted_images = sort_slices_spatially(images)
         (
@@ -85,20 +98,34 @@ def load_ct_series(
     # Voxels keep the values the modality LUT produced - Hounsfield units
     # for CT - rather than being normalised, so what is rendered, sampled
     # and thresholded is the number in the DICOM file.
+    # PET is only comparable between patients as SUV, so it is converted when
+    # the header allows.
+    modality = str(getattr(selected_file, "Modality", "") or "")
+    suv_note = ""
+    units = ""
+    if modality == "CT":
+        units = "HU"
+    elif modality == "PT":
+        suv_factor, units = suv_scaling(sorted_images)
+        if suv_factor is None:
+            suv_note = f"PET values were left in their stored units because {units}."
+            units = str(getattr(sorted_images[0], "Units", "") or "")
+        else:
+            ct_volume = ct_volume * np.float32(suv_factor)
     ct_volume, intensity_min, intensity_max = image_intensity_range(ct_volume)
 
     slice_spacing = slice_spacing or 1.0
     spacing_values = (float(slice_spacing), float(spacing[0]), float(spacing[1]))
 
     # Named after the modality so an MR series is not labelled "CT" in the
-    # outliner. check_dicom_image_type has already limited it to CT or MR.
-    modality = str(getattr(selected_file, "Modality", "") or "")
+    # outliner. check_dicom_image_type has already limited it to CT, MR or PT.
+    series_name = "PET" if modality == "PT" else modality or "Image"
     # The lowest intensity - air, in a CT - is the grid's background, so the
     # space outside the scan reads as empty rather than as 0 HU water.
     result = write_vdb_volume(
         ct_volume,
         spacing_values,
-        f"{modality or 'Image'}.vdb",
+        f"{series_name}.vdb",
         background=intensity_min,
     )
     if not result:
@@ -112,6 +139,7 @@ def load_ct_series(
     # Volume presets read this to decide whether the voxels are in a
     # calibrated unit (Hounsfield) or a per-scan intensity range.
     ct_object["medblend_modality"] = modality
+    ct_object["medblend_units"] = units
     # The range the voxels actually occupy, in the units they are stored in.
     # Volume presets window their transfer functions onto it, and it saves the
     # user reading a histogram to find a threshold. Recorded before the
@@ -174,6 +202,15 @@ def load_ct_series(
             "Warning",
             "ERROR",
         )
+
+    notes = [suv_note] if suv_note else []
+    if volume_count > 1:
+        notes.append(
+            f"The series holds {volume_count} volumes at the same positions, such as echoes "
+            "or time points. Only one was imported."
+        )
+    if notes:
+        show_message_box(" ".join(notes), "Image Import Notes", "INFO")
 
     if preset_name and preset_name != NO_PRESET:
         apply_volume_preset(

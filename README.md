@@ -59,19 +59,37 @@ GitHub Actions artifacts expire. If the build download has expired, check the re
 
 ### Import a patient study
 
+**All at once.** Choose **Load Study Folder** and pick the folder holding the exported files; subfolders are searched too. MedBlend lists the image series, structure sets, doses and plans it finds, so you can untick what you do not need and open the arrow beside a structure set to choose its structures. The planning images and the structures are ticked for you. Couch, marker and other helper structures are not. If the folder holds more than one patient, the list says so.
+
+**One file at a time.**
+
 1. Save your Blender scene, for example as `study.blend`.
-2. In the **Medical** sidebar, choose **Load DICOM Images** and select **one slice** from the planning CT or MR series. MedBlend finds the other slices with the same series UID in that directory. For CT, try **CT-Bone** in the file dialog’s **Preset** dropdown. You can change the [volume rendering preset](#volume-rendering-presets) later.
+2. In the **Medical** sidebar, choose **Load DICOM Images** and select **one slice** from the planning CT, MR or PET series. MedBlend finds the other slices with the same series UID in that directory. For CT, try **CT-Bone** in the file dialog’s **Preset** dropdown. You can change the [volume rendering preset](#volume-rendering-presets) later.
 3. Add the corresponding structures, dose or plan with the buttons below. For a structure set, place the RTSTRUCT file beside its referenced image slices so MedBlend can use their voxel grid. For a photon plan, importing the matching CT first lets the beam rig follow the CT when you move, rotate or scale it.
 
 <img src=".github/images/medical-image-importers.webp" width="390" alt="MedBlend sidebar showing the Load DICOM Images, Load DICOM Dose and Load DICOM Structures buttons">
 
 | Medical sidebar button | Select in the file browser | What appears in Blender |
 | --- | --- | --- |
-| **Load DICOM Images** | One CT or MR slice | A volume containing the image series. |
-| **Load DICOM Structures** | RT Structure Set (RTSTRUCT) | A separate volume for each imported ROI, coloured from the structure set. |
+| **Load DICOM Images** | One CT, MR or PET slice, or an enhanced multi-frame file | A volume containing the image series. |
+| **Load DICOM Structures** | RT Structure Set (RTSTRUCT) | A list to choose structures from. Each becomes a volume, a smooth closed mesh, or both, coloured from the structure set. |
 | **Load DICOM Dose** | RT Dose (RTDOSE) | A dose volume. The object’s custom properties record its maximum dose and the DICOM dose units. |
 | **Load Photon Plan** | Conventional photon RT Plan (RTPLAN) | A collection for each imported beam, containing animated MLC leaves and jaws. [View the playback example](#play-a-photon-plan). |
 | **Load Proton Plan** | Scanned proton RT Ion Plan | Spot spheres grouped by beam geometry. The sphere radius represents spot meterset, with a common scale across the plan. Comparing beams requires a beam meterset for every proton beam; otherwise raw weights are shown with a warning. |
+
+**PET.** A PET series is converted to body-weight SUV when it is stored in Bq/ml and its header holds the patient weight, injected dose, half-life and times this needs. Otherwise the stored values are kept and a message says what is missing. The volume's `medblend_units` property records which one you have. Check SUVs against your clinical software before relying on them.
+
+**Multi-frame files.** When one file or series holds several volumes at the same positions, such as echoes or time points, MedBlend imports the most complete one and tells you.
+
+### Show isodose surfaces
+
+Select a dose volume and choose **Isodose Surfaces**. Enter levels such as `95, 80, 50`, in per cent or in Gy. **100% Dose** is the dose that 100% stands for, usually the prescription; leave it at zero to use the maximum of the dose grid. The surfaces run from red for the highest level to blue for the lowest and follow the dose volume when it moves. The matching legend stands beside the dose, facing Blender's front view, and can be moved freely.
+
+### Show slices with dose
+
+Select an image volume and choose **Slice Planes** for axial, coronal and sagittal slices through its middle. The volume is hidden so that the planes are visible; turn it back on in the Outliner. If a dose shares the image's Frame of Reference, it is laid over the slices from blue at low dose to red at the maximum. Select a plane to change its slice number, window, dose, lowest dose shown and opacity in the **Medical** sidebar.
+
+Slices are redrawn when you change a setting, not during animation playback. If you move the image or the dose separately, change any setting to redraw the overlay. An oblique series is cut along its own axes.
 
 ### Play a photon plan
 
@@ -83,7 +101,7 @@ GitHub Actions artifacts expire. If the build download has expired, check the re
 
 *Three control points from a synthetic plan imported in Blender 5.2. Each view follows the collimator. Blue and amber identify the banks for this illustration. The dark opening is the aperture.*
 
-**Geometry and timing.** MLCX and MLCY leaf widths come from adjacent DICOM leaf boundaries. The rectangular leaves have schematic outer lengths and flat tips. When both source-axis and source-to-device distances are available, MedBlend scales the aperture to the device plane. A missing device distance triggers a notice with the assumed distance. A missing source-axis distance places the aperture at isocentre. Motion interpolates linearly between control points, including zero-meterset transitions. Timeline spacing is for visual playback.
+**Geometry and timing.** MLCX and MLCY leaf widths come from adjacent DICOM leaf boundaries. The rectangular leaves have schematic outer lengths and flat tips. When both source-axis and source-to-device distances are available, MedBlend scales the aperture to the device plane. A missing device distance triggers a notice with the assumed distance. A missing source-axis distance places the aperture at isocentre. Dual-layer collimators such as Halcyon show both layers, and fluence passes only where both are open. If the plan omits the layer distances, their heights are schematic. Motion interpolates linearly between control points, including zero-meterset transitions. Timeline spacing is for visual playback.
 
 **Supported setups.** Photon import supports head-first and feet-first supine, prone and decubitus setups. A missing patient position defaults to HFS with a notice. MedBlend skips beams that use enhanced beam limiting devices, gantry pitch, table pitch or roll, eccentric rotation or dynamic table translations, and reports the reason.
 
@@ -114,6 +132,8 @@ The proton importer supports the eight axial patient positions. It skips beams w
 CT, dose and ROI volumes read their voxel data from external VDB files. With the default settings, saving `study.blend` keeps those files in **`study_vdb/`** beside the scene. If you imported into an unsaved scene, MedBlend copies the temporary VDBs there on the first save. **Move or share the folder together with the .blend file.**
 
 If you choose a **VDB Temp Directory** in the Medical sidebar or extension preferences, MedBlend writes the volumes there instead. Keep that directory accessible when reopening the scene. Each import creates uniquely named files.
+
+**Delete Unused Files**, at the bottom of the sidebar, lists the VDB files MedBlend generated that the open scene no longer uses, and deletes them after you confirm. It cannot be undone, and older copies or backups of the scene may still need those files. Save the scene first.
 
 ## Adjust CT and dose materials
 
@@ -167,6 +187,8 @@ The material also records what it was built from as custom properties (`medblend
 Colours are converted from Slicer's sRGB display values into Blender's scene-linear colour space, so hues match rather than rendering washed out. Two parts of a Slicer preset have no Blender equivalent and are not applied: the gradient opacity functions, because shader nodes cannot read a volume's gradient magnitude, and the Phong shading parameters, because Blender's volume shader is physically based - those are recorded on the material for reference instead.
 
 The presets are reproduced from Slicer under its BSD-style licence; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). To refresh them from a newer Slicer release, run `python "development scripts/generate_preset_data.py"`.
+
+Presets are applied to image volumes only. Dose, structure and fluence volumes in the selection keep their materials.
 
 ## Converting CT volumes into a mesh
 
@@ -222,9 +244,20 @@ blender --command extension validate dist/medblend-2.2.0.zip
 
 Upload the archive produced by `extension build` to the Blender Extensions platform. Do not upload the repository or GitHub's generated source archive. GitHub Actions runs the unit tests and builds and validates the extension package for every push and pull request.
 
+### Check your own exports
+
+The automated tests use synthetic files and the few vendor files bundled with pydicom. To check exports from your planning system, put each study in its own subfolder and run the following with MedBlend installed:
+
+```bash
+blender --background --python tests/check_real_exports.py -- /path/to/exports
+```
+
+It imports each study, compares every structure with its contour coordinates, and reports how far the high-dose region is from the target. Feet-first and prone studies are the most useful. Use phantom or anonymised data, and do not add it to this repository.
+
 ## Known Issues
-- Not tested on MRI, SPECT, PET or other imaging modalities.
-- CT/MR series and RT Dose grids must have uniform slice/plane spacing. MedBlend
+- PET SUV scaling, enhanced multi-frame files and dual-layer MLC plans have only been tested with synthetic data. SPECT is not supported.
+- JPEG and JPEG 2000 compressed images need a decoder that is not bundled. Export them uncompressed.
+- CT/MR/PET series and RT Dose grids must have uniform slice/plane spacing. MedBlend
   rejects non-uniform or duplicate positions because a single OpenVDB volume
   cannot preserve them without resampling.
 - CT/MR stacks with sideways displacement between slice origins (shear, as in

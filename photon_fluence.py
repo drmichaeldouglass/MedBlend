@@ -362,6 +362,7 @@ def build_fluence(ds, sources, beams, plan, ct, transform, first, last, spacing,
                 for parent in list(obj.users_collection):
                     parent.objects.unlink(obj)
                 collection.objects.link(obj)
+                obj["medblend_is_fluence"] = True
                 obj.name = f"Fluence at frame {frame}"
                 obj.parent = ct
                 if ct is not None:

@@ -2,7 +2,24 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import bpy
+
+#: Lists receiving messages instead of a popup, innermost last.
+_collectors: list[list[str]] = []
+
+
+@contextmanager
+def collect_messages():
+    """Gather messages in a list rather than stacking one popup per import."""
+
+    messages: list[str] = []
+    _collectors.append(messages)
+    try:
+        yield messages
+    finally:
+        _collectors.pop()
 
 
 def show_message_box(message: str = "", title: str = "Message", icon: str = "INFO") -> None:
@@ -12,6 +29,10 @@ def show_message_box(message: str = "", title: str = "Message", icon: str = "INF
     background/headless runs. Import failures must still be reported there
     rather than masking the original problem with a UI error.
     """
+
+    if _collectors:
+        _collectors[-1].append(str(message))
+        return
 
     if bpy.app.background:
         print(f"MedBlend [{title}] {message}")

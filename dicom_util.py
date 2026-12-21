@@ -9,6 +9,9 @@ import numpy as np
 import pydicom
 from pydicom.pixels import apply_modality_lut
 
+from .multiframe import expand_frames
+from .progress import progress
+
 
 #: Largest distance, in millimetres, a stored position may sit from the regular
 #: grid fitted through it. DICOM coordinates are decimal strings that exporters
@@ -58,16 +61,21 @@ def is_structure_file(ds: pydicom.Dataset) -> bool:
 
 
 def check_dicom_image_type(ds: pydicom.Dataset) -> bool:
-    """Check whether the dataset represents a CT or MR image."""
+    """Check whether the dataset represents a CT, MR or PET image."""
 
     try:
-        return ds.Modality in {"CT", "MR"}
+        return ds.Modality in {"CT", "MR", "PT"}
     except Exception:
         return False
 
 
-def load_dicom_series(folder: Path, series_uid: str) -> List[pydicom.Dataset]:
-    """Load the CT/MR files in ``folder`` that belong to ``series_uid``.
+def load_dicom_series(
+    folder: Path, series_uid: str, paths: Sequence[Path] | None = None
+) -> List[pydicom.Dataset]:
+    """Load the image files in ``folder`` that belong to ``series_uid``.
+
+    ``paths`` replaces the folder listing when the files are already known.
+    Enhanced multi-frame files contribute one entry per frame.
 
     Scans headers only (``stop_before_pixels``) first, so pixel data is read
     and decoded just for the slices of the requested series rather than for
@@ -76,7 +84,8 @@ def load_dicom_series(folder: Path, series_uid: str) -> List[pydicom.Dataset]:
 
     matching_paths: List[Path] = []
     seen_sop_uids: set[str] = set()
-    for file_path in sorted(folder.iterdir()):
+    candidates = sorted(folder.iterdir()) if paths is None else list(paths)
+    for file_path in candidates:
         if not file_path.is_file():
             continue
         try:
@@ -97,11 +106,13 @@ def load_dicom_series(folder: Path, series_uid: str) -> List[pydicom.Dataset]:
         matching_paths.append(file_path)
 
     images: List[pydicom.Dataset] = []
-    for file_path in matching_paths:
-        try:
-            images.append(pydicom.dcmread(file_path))
-        except Exception:
-            continue
+    with progress(len(matching_paths)) as step:
+        for index, file_path in enumerate(matching_paths):
+            step(index)
+            try:
+                images.extend(expand_frames(pydicom.dcmread(file_path)))
+            except Exception:
+                continue
     return images
 
 
@@ -363,92 +374,94 @@ def extract_dicom_data(
     )
     dicom_3d_array = []
     slice_positions = []
-    for index, dataset in enumerate(images):
-        try:
-            stored_pixels = np.asarray(dataset.pixel_array)
-            pixels = np.asarray(stored_pixels, dtype=np.float32)
-        except Exception as exc:
-            raise ValueError(
-                f"Could not decode pixel data for slice {index + 1} of {len(images)}. "
-                f"The transfer syntax may be unsupported by pydicom: {exc}"
-            ) from exc
-
-        if pixels.ndim != 2:
-            raise ValueError(
-                f"Slice {index + 1} has {pixels.ndim} pixel dimensions; only single-frame "
-                "2D CT/MR slices are supported."
-            )
-        # Mixed in-plane sizes cannot be stacked into one volume, and NumPy's
-        # own error for a ragged stack does not say which file is at fault.
-        if expected_shape is None:
-            expected_shape = pixels.shape
-        elif pixels.shape != expected_shape:
-            raise ValueError(
-                f"Slice {index + 1} is {pixels.shape[0]}x{pixels.shape[1]} but the series "
-                f"starts with {expected_shape[0]}x{expected_shape[1]}. All slices in a "
-                "series must share the same matrix size."
-            )
-
-        orientation = _optional_numeric_vector(
-            getattr(dataset, "ImageOrientationPatient", None),
-            6,
-            "ImageOrientationPatient",
-            index + 1,
-        )
-        pixel_spacing = _optional_numeric_vector(
-            getattr(dataset, "PixelSpacing", None),
-            2,
-            "PixelSpacing",
-            index + 1,
-        )
-        if (orientation is None) != (reference_orientation is None) or (
-            orientation is not None
-            and not np.allclose(orientation, reference_orientation, rtol=1e-5, atol=1e-6)
-        ):
-            raise ValueError(
-                f"Slice {index + 1} has ImageOrientationPatient inconsistent with slice 1."
-            )
-        if (pixel_spacing is None) != (reference_spacing is None) or (
-            pixel_spacing is not None
-            and not np.allclose(pixel_spacing, reference_spacing, rtol=1e-4, atol=1e-3)
-        ):
-            raise ValueError(f"Slice {index + 1} has PixelSpacing inconsistent with slice 1.")
-
-        # Apply the modality LUT per slice: RescaleSlope/Intercept may differ
-        # between slices, in which case raw stored values are not comparable.
-        if getattr(dataset, "ModalityLUTSequence", None):
-            # LUT indexing requires the original integer pixels. A modality
-            # LUT takes precedence over rescale tags when both are present.
+    with progress(len(images)) as step:
+        for index, dataset in enumerate(images):
+            step(index)
             try:
-                pixels = np.asarray(
-                    apply_modality_lut(stored_pixels, dataset), dtype=np.float32
-                )
+                stored_pixels = np.asarray(dataset.pixel_array)
+                pixels = np.asarray(stored_pixels, dtype=np.float32)
             except Exception as exc:
                 raise ValueError(
-                    f"Slice {index + 1} has an invalid ModalityLUTSequence: {exc}"
+                    f"Could not decode pixel data for slice {index + 1} of {len(images)}. "
+                    f"The transfer syntax may be unsupported by pydicom: {exc}"
                 ) from exc
-        else:
-            slope = float_or(getattr(dataset, "RescaleSlope", 1.0), 1.0)
-            intercept = float_or(getattr(dataset, "RescaleIntercept", 0.0), 0.0)
-            if not np.isfinite(slope) or not np.isfinite(intercept):
+
+            if pixels.ndim != 2:
                 raise ValueError(
-                    f"Slice {index + 1} has a non-finite RescaleSlope or RescaleIntercept."
+                    f"Slice {index + 1} has {pixels.ndim} pixel dimensions; only single-frame "
+                    "2D CT/MR slices are supported."
                 )
-            if slope != 1.0 or intercept != 0.0:
-                pixels = pixels * np.float32(slope) + np.float32(intercept)
-        if not np.all(np.isfinite(pixels)):
-            raise ValueError(f"Slice {index + 1} contains non-finite intensity values.")
-        dicom_3d_array.append(pixels)
-        raw_position = getattr(dataset, "ImagePositionPatient", None)
-        if raw_position is not None:
-            slice_positions.append(
-                _optional_numeric_vector(
-                    raw_position,
-                    3,
-                    "ImagePositionPatient",
-                    index + 1,
+            # Mixed in-plane sizes cannot be stacked into one volume, and NumPy's
+            # own error for a ragged stack does not say which file is at fault.
+            if expected_shape is None:
+                expected_shape = pixels.shape
+            elif pixels.shape != expected_shape:
+                raise ValueError(
+                    f"Slice {index + 1} is {pixels.shape[0]}x{pixels.shape[1]} but the series "
+                    f"starts with {expected_shape[0]}x{expected_shape[1]}. All slices in a "
+                    "series must share the same matrix size."
                 )
+
+            orientation = _optional_numeric_vector(
+                getattr(dataset, "ImageOrientationPatient", None),
+                6,
+                "ImageOrientationPatient",
+                index + 1,
             )
+            pixel_spacing = _optional_numeric_vector(
+                getattr(dataset, "PixelSpacing", None),
+                2,
+                "PixelSpacing",
+                index + 1,
+            )
+            if (orientation is None) != (reference_orientation is None) or (
+                orientation is not None
+                and not np.allclose(orientation, reference_orientation, rtol=1e-5, atol=1e-6)
+            ):
+                raise ValueError(
+                    f"Slice {index + 1} has ImageOrientationPatient inconsistent with slice 1."
+                )
+            if (pixel_spacing is None) != (reference_spacing is None) or (
+                pixel_spacing is not None
+                and not np.allclose(pixel_spacing, reference_spacing, rtol=1e-4, atol=1e-3)
+            ):
+                raise ValueError(f"Slice {index + 1} has PixelSpacing inconsistent with slice 1.")
+
+            # Apply the modality LUT per slice: RescaleSlope/Intercept may differ
+            # between slices, in which case raw stored values are not comparable.
+            if getattr(dataset, "ModalityLUTSequence", None):
+                # LUT indexing requires the original integer pixels. A modality
+                # LUT takes precedence over rescale tags when both are present.
+                try:
+                    pixels = np.asarray(
+                        apply_modality_lut(stored_pixels, dataset), dtype=np.float32
+                    )
+                except Exception as exc:
+                    raise ValueError(
+                        f"Slice {index + 1} has an invalid ModalityLUTSequence: {exc}"
+                    ) from exc
+            else:
+                slope = float_or(getattr(dataset, "RescaleSlope", 1.0), 1.0)
+                intercept = float_or(getattr(dataset, "RescaleIntercept", 0.0), 0.0)
+                if not np.isfinite(slope) or not np.isfinite(intercept):
+                    raise ValueError(
+                        f"Slice {index + 1} has a non-finite RescaleSlope or RescaleIntercept."
+                    )
+                if slope != 1.0 or intercept != 0.0:
+                    pixels = pixels * np.float32(slope) + np.float32(intercept)
+            if not np.all(np.isfinite(pixels)):
+                raise ValueError(f"Slice {index + 1} contains non-finite intensity values.")
+            dicom_3d_array.append(pixels)
+            raw_position = getattr(dataset, "ImagePositionPatient", None)
+            if raw_position is not None:
+                slice_positions.append(
+                    _optional_numeric_vector(
+                        raw_position,
+                        3,
+                        "ImagePositionPatient",
+                        index + 1,
+                    )
+                )
 
     if slice_positions and len(slice_positions) != len(images):
         raise ValueError("ImagePositionPatient is missing on some slices of the series.")
