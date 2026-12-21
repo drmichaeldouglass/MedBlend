@@ -10,6 +10,35 @@ import pydicom
 from pydicom.pixels import apply_modality_lut
 
 
+#: Largest distance, in millimetres, a stored position may sit from the regular
+#: grid fitted through it. DICOM coordinates are decimal strings that exporters
+#: commonly round to two or three places, so exact agreement cannot be expected.
+POSITION_TOLERANCE_MM = 0.05
+
+
+def position_tolerance(spacing: float) -> float:
+    """Rounding allowance for planes ``spacing`` mm apart, tighter for thin ones."""
+
+    return min(POSITION_TOLERANCE_MM, 0.1 * abs(spacing))
+
+
+def uniform_step(positions) -> float | None:
+    """Signed step of evenly spaced ``positions``, or ``None`` if they are uneven.
+
+    The step comes from the end points and every position is checked against
+    the resulting grid. A median of consecutive differences instead carries
+    the rounding of a single step, which accumulates along the stack: slices
+    2/3 mm apart stored to three decimals drift 0.1 mm over 300 slices.
+    """
+
+    positions = np.asarray(positions, dtype=float)
+    step = float(positions[-1] - positions[0]) / (len(positions) - 1)
+    grid = positions[0] + step * np.arange(len(positions))
+    if not np.allclose(positions, grid, rtol=0.0, atol=position_tolerance(step)):
+        return None
+    return step
+
+
 def is_dose_file(ds: pydicom.Dataset) -> bool:
     """Return ``True`` when the dataset represents a dose file."""
 
@@ -142,14 +171,17 @@ def image_orientation_axes(
 
     row_dir = row_dir / row_norm
     col_dir = col_dir / col_norm
-    if abs(float(np.dot(row_dir, col_dir))) > 1e-4:
+    # Direction cosines rounded to four decimals are off by up to about 2e-4.
+    if abs(float(np.dot(row_dir, col_dir))) > 5e-4:
         raise ValueError("ImageOrientationPatient row and column directions are not orthogonal")
 
     normal_dir = np.cross(row_dir, col_dir)
     normal_norm = float(np.linalg.norm(normal_dir))
     if normal_norm <= 1e-8:
         raise ValueError("ImageOrientationPatient does not define a usable slice direction")
-    return row_dir, col_dir, normal_dir / normal_norm
+    normal_dir = normal_dir / normal_norm
+    # Remove the rounding left in the pair so callers get an exact rotation.
+    return row_dir, np.cross(normal_dir, row_dir), normal_dir
 
 
 def sort_slices_spatially(images: Sequence[pydicom.Dataset]) -> List[pydicom.Dataset]:
@@ -200,7 +232,8 @@ def validate_slice_positions(slice_positions, normal_dir) -> None:
     offsets = positions - positions[0]
     projections = offsets @ normal
     in_plane = offsets - projections[:, None] * normal
-    if not np.allclose(in_plane, 0.0, rtol=0.0, atol=1e-3):
+    tolerance = position_tolerance(np.ptp(projections) / (len(positions) - 1))
+    if np.any(np.linalg.norm(in_plane, axis=1) > tolerance):
         raise ValueError(
             "CT/MR slice origins have in-plane displacement (a sheared stack). "
             "MedBlend cannot preserve this geometry with its current volume "
@@ -239,8 +272,8 @@ def _compute_slice_spacing(
                     "CT/MR slices contain duplicate or invalid ImagePositionPatient values."
                 )
 
-            slice_spacing = float(np.median(deltas))
-            if not np.allclose(deltas, slice_spacing, rtol=1e-4, atol=1e-3):
+            step = uniform_step(projections)
+            if step is None:
                 positions_text = ", ".join(f"{value:.3g}" for value in deltas[:6])
                 if len(deltas) > 6:
                     positions_text += ", ..."
@@ -250,7 +283,7 @@ def _compute_slice_spacing(
                     "slice positions in a linearly transformed VDB volume."
                 )
             validate_slice_positions(positions, normal / norm)
-            return slice_spacing
+            return abs(step)
 
     return positive_float_or(fallback_thickness, 1.0)
 

@@ -12,7 +12,9 @@ from .dicom_util import (
     float_or,
     image_orientation_axes,
     is_structure_file,
+    position_tolerance,
     positive_float_or,
+    uniform_step,
     validate_slice_positions,
 )
 from .node_groups import apply_structure_material
@@ -24,6 +26,16 @@ from .volume_utils import (
     set_object_patient_transform,
     write_vdb_volume,
 )
+
+
+#: Largest distance, in millimetres, between a contour and the plane it belongs
+#: to. Wider than the slice tolerance because the contour and the image position
+#: are rounded separately, often to different numbers of decimals.
+CONTOUR_TOLERANCE_MM = 0.1
+
+
+def _contour_tolerance(slice_spacing: float) -> float:
+    return min(CONTOUR_TOLERANCE_MM, 0.25 * slice_spacing)
 
 
 def _load_reference_image_slices(directory_path: Path, dicom_structure: pydicom.Dataset) -> list[pydicom.Dataset]:
@@ -182,8 +194,8 @@ def _build_geometry(image_slices: list[pydicom.Dataset]):
             raise ValueError(
                 "Referenced CT/MR slices contain duplicate or invalid positions."
             )
-        slice_spacing = float(np.median(np.abs(deltas)))
-        if not np.allclose(np.abs(deltas), slice_spacing, rtol=1e-4, atol=1e-3):
+        slice_spacing = uniform_step(sorted_projections)
+        if slice_spacing is None:
             spacing_text = ", ".join(f"{value:.3g}" for value in np.abs(deltas[:6]))
             if len(deltas) > 6:
                 spacing_text += ", ..."
@@ -350,13 +362,13 @@ def _build_geometry_from_contours(dicom_structure: pydicom.Dataset):
     contour_slice_positions = []
     for points in contour_sets:
         projected = points @ normal_dir
-        if np.ptp(projected) > 1e-3:
+        if np.ptp(projected) > CONTOUR_TOLERANCE_MM:
             raise ValueError("Structure contours do not lie on parallel planes.")
         contour_slice_positions.append(float(np.mean(projected)))
 
     unique_slices = []
     for value in sorted(contour_slice_positions):
-        if not unique_slices or abs(value - unique_slices[-1]) > 1e-3:
+        if not unique_slices or abs(value - unique_slices[-1]) > 1e-2:
             unique_slices.append(value)
 
     min_slice, max_slice = unique_slices[0], unique_slices[-1]
@@ -365,19 +377,22 @@ def _build_geometry_from_contours(dicom_structure: pydicom.Dataset):
         # A missing contour plane leaves a gap. The median gap may move or
         # merge contours, so verify the inferred lattice against every plane.
         distances = np.asarray(unique_slices) - min_slice
-        smallest_gap = float(np.min(np.diff(distances)))
+        gaps = np.diff(distances)
+        smallest_gap = float(np.min(gaps))
         # The smallest observed gap can itself span missing planes. Try
         # successively finer subdivisions, preferring the coarsest fit.
         # Bound refinement so noise cannot imply an enormous mask.
         slice_spacing = None
         for subdivisions in range(1, 65):
-            intervals = round(float(distances[-1]) * subdivisions / smallest_gap)
+            # Count each gap separately: dividing the full extent by one
+            # rounded gap miscounts the planes of a long stack.
+            intervals = int(np.sum(np.rint(gaps * subdivisions / smallest_gap)))
             if intervals > 8192:
                 break
             candidate = float(distances[-1]) / intervals
             indices = np.rint(distances / candidate)
             if np.all(np.diff(indices) > 0) and np.allclose(
-                distances, indices * candidate, rtol=0, atol=1e-3
+                distances, indices * candidate, rtol=0, atol=position_tolerance(candidate)
             ):
                 slice_spacing = candidate
                 break
@@ -582,6 +597,8 @@ def iter_roi_masks(dicom_structure: pydicom.Dataset, geometry):
     num_slices = geometry["num_slices"]
     origin = geometry["origin"]
     inv_basis = geometry["inv_basis"]
+    slice_spacing = geometry["spacing"][0]
+    tolerance_mm = _contour_tolerance(slice_spacing)
 
     for roi_contour in getattr(dicom_structure, "ROIContourSequence", []):
         roi_number = int(float_or(getattr(roi_contour, "ReferencedROINumber", -1), -1))
@@ -599,7 +616,7 @@ def iter_roi_masks(dicom_structure: pydicom.Dataset, geometry):
                 continue
 
             ijk = _contour_points_to_ijk(points_xyz, origin, inv_basis)
-            if np.ptp(ijk[:, 2]) * geometry["spacing"][0] > 1e-3:
+            if np.ptp(ijk[:, 2]) * slice_spacing > tolerance_mm:
                 # A mask slice cannot represent a polygon tilted across planes.
                 skipped += 1
                 continue
@@ -607,8 +624,8 @@ def iter_roi_masks(dicom_structure: pydicom.Dataset, geometry):
             slice_index = int(np.rint(plane))
             # Never fold contours on a missing plane onto a neighbouring
             # slice, where XOR can erase valid contours.
-            distance_mm = abs(plane - slice_index) * geometry["spacing"][0]
-            if not 0 <= slice_index < num_slices or distance_mm > 1e-3:
+            distance_mm = abs(plane - slice_index) * slice_spacing
+            if not 0 <= slice_index < num_slices or distance_mm > tolerance_mm:
                 skipped += 1
                 continue
 
