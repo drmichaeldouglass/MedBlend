@@ -143,7 +143,7 @@ ops = _Namespace()
 
 class path:
     @staticmethod
-    def abspath(value):
+    def abspath(value, start=None, library=None):
         return value
 
 

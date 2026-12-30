@@ -86,17 +86,24 @@ def _assign_material(obj: Optional[bpy.types.Object], material: bpy.types.Materi
     return True
 
 
-# Blender truncates datablock names past this length. A truncated name would
-# never match the cache lookup below, so every re-import would copy the
-# material again and the file would accumulate one copy per import.
+# Blender truncates datablock names past this length (in UTF-8 bytes). A
+# truncated name would never match the cache lookup below, so every re-import
+# would copy the material again and the file would accumulate one copy per import.
 _MAX_DATABLOCK_NAME = 63
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _variant_name(base_name: str, counter: int) -> str:
     """Name a per-window or per-colour copy so the cache lookup can find it."""
 
     suffix = "" if counter == 0 else f"_{counter}"
-    return base_name[: _MAX_DATABLOCK_NAME - len(suffix)] + suffix
+    return _truncate_utf8(base_name, _MAX_DATABLOCK_NAME - len(suffix.encode("utf-8"))) + suffix
 
 
 def _socket(node, name: str):
@@ -225,6 +232,7 @@ def _windowed_material(
     else:
         return base_material
 
+    material = None
     try:
         material = base_material.copy()
         material.name = candidate
@@ -232,6 +240,11 @@ def _windowed_material(
         if zero_input_defaults:
             _fill_zero_inputs(material, zero_input_defaults)
     except Exception:
+        if material is not None:
+            try:
+                bpy.data.materials.remove(material)
+            except Exception:
+                pass
         return base_material
 
     return material
@@ -337,11 +350,18 @@ def apply_structure_material(
         candidate = _variant_name(base_name, counter)
         existing = bpy.data.materials.get(candidate)
         if existing is None:
+            copied = None
             try:
-                material = base_material.copy()
-                material.name = candidate
-                _set_material_color(material, rgba)
+                copied = base_material.copy()
+                copied.name = candidate
+                _set_material_color(copied, rgba)
+                material = copied
             except Exception:
+                if copied is not None:
+                    try:
+                        bpy.data.materials.remove(copied)
+                    except Exception:
+                        pass
                 material = base_material
             break
         if _material_has_color(existing, rgba):
@@ -394,6 +414,7 @@ def _windowed_spot_node_group(node_group, window: tuple[float, float]):
     else:
         return node_group
 
+    windowed_group = None
     try:
         windowed_group = node_group.copy()
         windowed_group.name = candidate
@@ -401,6 +422,11 @@ def _windowed_spot_node_group(node_group, window: tuple[float, float]):
             windowed_group.nodes[node_name].inputs["Material"].default_value = material
         windowed_group[_WINDOW_PROPERTY] = [float(low), float(high)]
     except Exception:
+        if windowed_group is not None:
+            try:
+                bpy.data.node_groups.remove(windowed_group)
+            except Exception:
+                pass
         return node_group
     return windowed_group
 

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
+
 import bpy
 import numpy as np
 
-from .volume_utils import read_volume_array
+from .volume_utils import DOSE_IMPORT_INDEX_KEY, read_volume_array
 
 AXIAL, CORONAL, SAGITTAL = "AXIAL", "CORONAL", "SAGITTAL"
 
@@ -122,6 +124,13 @@ def update_plane(obj) -> None:
     # Otherwise the pixels are lost when the scene is saved and reopened.
     settings.image.pack()
     index = min(max(settings.index, 0), _array.shape[settings.axis] - 1)
+    if settings.index != index:
+        previous = settings.setting_up
+        settings.setting_up = True
+        try:
+            settings.index = index
+        finally:
+            settings.setting_up = previous
     obj.location[settings.axis] = index * spacing[settings.axis] / 1000.0
 
 
@@ -156,7 +165,17 @@ def find_dose_for(image_obj):
         if obj.get("medblend_dose_max") is not None
         and obj.get("medblend_frame_of_reference_uid") == frame_uid
     ]
-    return doses[-1] if doses else None
+    if not doses:
+        return None
+
+    def _import_order(entry) -> tuple[int, int]:
+        position, obj = entry
+        try:
+            return int(obj.get(DOSE_IMPORT_INDEX_KEY, 0)), position
+        except (TypeError, ValueError):
+            return 0, position
+
+    return max(enumerate(doses), key=_import_order)[1]
 
 
 def create_slice_planes(image_obj, orientations, dose_obj=None) -> list:
@@ -174,46 +193,54 @@ def create_slice_planes(image_obj, orientations, dose_obj=None) -> list:
         high = float(image_obj.get("medblend_intensity_max", array.max()))
         center, width = (low + high) / 2.0, max(high - low, 1e-6)
 
-    collection = bpy.data.collections.new(f"Slices - {image_obj.name}")
-    bpy.context.scene.collection.children.link(collection)
     planes = []
-    for orientation in orientations:
-        axis = axes[orientation]
-        first, second = _in_plane_axes(axis)
-        rows, cols = array.shape[first], array.shape[second]
-        name = f"{orientation.capitalize()} slice"
+    with ExitStack() as rollback:
+        collection = bpy.data.collections.new(f"Slices - {image_obj.name}")
+        rollback.callback(bpy.data.collections.remove, collection)
+        bpy.context.scene.collection.children.link(collection)
+        for orientation in orientations:
+            axis = axes[orientation]
+            first, second = _in_plane_axes(axis)
+            rows, cols = array.shape[first], array.shape[second]
+            name = f"{orientation.capitalize()} slice"
 
-        mesh = bpy.data.meshes.new(name)
-        corners = []
-        for row, col in ((0, 0), (0, cols), (rows, cols), (rows, 0)):
-            corner = [0.0, 0.0, 0.0]
-            # Voxel centres sit on whole indices, so the edges are half out.
-            corner[first] = (row - 0.5) * spacing[first] / 1000.0
-            corner[second] = (col - 0.5) * spacing[second] / 1000.0
-            corners.append(corner)
-        mesh.from_pydata(corners, [], [(0, 1, 2, 3)])
-        uv = mesh.uv_layers.new(name="UVMap")
-        uv.data.foreach_set("uv", [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0])
+            mesh = bpy.data.meshes.new(name)
+            rollback.callback(bpy.data.meshes.remove, mesh)
+            corners = []
+            for row, col in ((0, 0), (0, cols), (rows, cols), (rows, 0)):
+                corner = [0.0, 0.0, 0.0]
+                # Voxel centres sit on whole indices, so the edges are half out.
+                corner[first] = (row - 0.5) * spacing[first] / 1000.0
+                corner[second] = (col - 0.5) * spacing[second] / 1000.0
+                corners.append(corner)
+            mesh.from_pydata(corners, [], [(0, 1, 2, 3)])
+            uv = mesh.uv_layers.new(name="UVMap")
+            uv.data.foreach_set("uv", [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0])
 
-        image = bpy.data.images.new(name, width=cols, height=rows)
-        mesh.materials.append(_slice_material(name, image))
-        obj = bpy.data.objects.new(name, mesh)
-        collection.objects.link(obj)
-        obj.parent = image_obj
-        # The position comes from the slice number, so a stray drag would only
-        # show an image where it does not belong.
-        obj.lock_location = obj.lock_rotation = obj.lock_scale = (True, True, True)
+            image = bpy.data.images.new(name, width=cols, height=rows)
+            rollback.callback(bpy.data.images.remove, image)
+            material = _slice_material(name, image)
+            rollback.callback(bpy.data.materials.remove, material)
+            mesh.materials.append(material)
+            obj = bpy.data.objects.new(name, mesh)
+            rollback.callback(bpy.data.objects.remove, obj, do_unlink=True)
+            collection.objects.link(obj)
+            obj.parent = image_obj
+            # The position comes from the slice number, so a stray drag would only
+            # show an image where it does not belong.
+            obj.lock_location = obj.lock_rotation = obj.lock_scale = (True, True, True)
 
-        settings = obj.medblend_slice
-        settings.setting_up = True
-        settings.image_object = image_obj
-        settings.dose_object = dose_obj
-        settings.image = image
-        settings.axis = axis
-        settings.index = array.shape[axis] // 2
-        settings.center = center
-        settings.width = width
-        settings.setting_up = False
-        update_plane(obj)
-        planes.append(obj)
+            settings = obj.medblend_slice
+            settings.setting_up = True
+            settings.image_object = image_obj
+            settings.dose_object = dose_obj
+            settings.image = image
+            settings.axis = axis
+            settings.index = array.shape[axis] // 2
+            settings.center = center
+            settings.width = width
+            settings.setting_up = False
+            update_plane(obj)
+            planes.append(obj)
+        rollback.pop_all()
     return planes

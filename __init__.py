@@ -250,15 +250,17 @@ class MEDBLEND_OT_Select_Vdb_Temp_Dir(bpy.types.Operator):
             self.report({"ERROR"}, "MedBlend preferences are not available.")
             return {"CANCELLED"}
         # Path("") is Path("."), so accepting an empty selection would quietly
-        # point the VDB directory at Blender's working directory.
-        raw = self.directory or self.filepath
+        # point the VDB directory at Blender's working directory. In Blender's
+        # file browser, ``directory`` is always the open folder while
+        # ``filepath`` holds the highlighted item, so prefer ``filepath``.
+        raw = self.filepath or self.directory
         if not raw:
             self.report({"ERROR"}, "No directory was selected.")
             return {"CANCELLED"}
-        selected_dir = Path(raw)
+        selected_dir = Path(bpy.path.abspath(raw))
         if selected_dir.is_file():
             selected_dir = selected_dir.parent
-        prefs.vdb_temp_dir = bpy.path.abspath(str(selected_dir))
+        prefs.vdb_temp_dir = str(selected_dir)
         return {"FINISHED"}
 
     def invoke(self, context, _event):

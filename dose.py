@@ -17,8 +17,10 @@ from .dicom_util import (
 from .node_groups import apply_dicom_shader
 from .ui_utils import show_message_box
 from .volume_utils import (
+    DOSE_IMPORT_INDEX_KEY,
     align_object_to_ct_frame,
     find_ct_anchor,
+    next_dose_import_index,
     set_object_patient_transform,
     write_vdb_volume,
 )
@@ -242,6 +244,7 @@ def load_dose(file_path: Path) -> bool:
         # Lets slice planes pick the dose that belongs to an image.
         dose_object["medblend_frame_of_reference_uid"] = frame_uid
     dose_max = float(np.max(dose_matrix)) if dose_matrix.size else 0.0
+    dose_object[DOSE_IMPORT_INDEX_KEY] = next_dose_import_index()
     dose_object["medblend_dose_max"] = dose_max
     dose_object["medblend_dose_units"] = str(getattr(dataset, "DoseUnits", "") or "")
 

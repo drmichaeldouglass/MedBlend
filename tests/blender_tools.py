@@ -127,6 +127,8 @@ with tempfile.TemporaryDirectory() as folder:
     volume = bm.calc_volume(signed=True) * 1e9
     bm.free()
     assert 0.8 * expected < volume < 1.2 * expected, (volume, expected)
+    bpy.context.view_layer.update()
+    assert couch.matrix_world.to_3x3().determinant() > 0, "structure mesh is inside-out"
 
     # Presets leave dose and structures alone, even when selected with an image.
     before = [list(obj.data.materials) for obj in (dose, roi)]
@@ -140,12 +142,14 @@ with tempfile.TemporaryDirectory() as folder:
     # Isodoses through the operator, with a legend.
     select(dose)
     assert bpy.ops.medblend.create_isodoses(levels="90; 50 30") == {"FINISHED"}
+    bpy.context.view_layer.update()
     isodoses = bpy.data.collections["Isodoses - " + dose.name]
     texts = [obj.data.body for obj in isodoses.objects if obj.type == "FONT"]
     assert len(texts) == 4 and texts[0] == "Isodose" and texts[1].startswith("90% ("), texts
     for obj in isodoses.objects:
         if obj.get("medblend_isodose_value"):
             assert obj.parent == dose and edge_use(obj.data) == {2}
+            assert obj.matrix_world.to_3x3().determinant() > 0, "isodose mesh is inside-out"
     with contextlib.suppress(RuntimeError):
         assert bpy.ops.medblend.create_isodoses(levels="ninety") == {"CANCELLED"}
 

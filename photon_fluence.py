@@ -14,6 +14,7 @@ from mathutils import Matrix
 
 from .photon_plan import _DEVICE_AXES, _beam_frames, _curve, _setup_rotation
 from .plan import IEC_BEAM_TO_DICOM, _finite_float
+from .progress import progress
 from .volume_utils import write_vdb_volume
 
 
@@ -56,10 +57,11 @@ def _beam_shares(dataset, beams):
             values.append(0.0)
             continue
         value = getattr(refs[number], "BeamMeterset", None)
-        if len(beams) == 1 and value is None:
+        if len(beams) == 1 and value in (None, ""):
             value = 1.0
         value = _finite_float(value, f"Beam {number} BeamMeterset")
-        if value < 0 or (value and getattr(beam, "PrimaryDosimeterUnit", "MU") != "MU"):
+        unit = str(getattr(beam, "PrimaryDosimeterUnit", "") or "MU").strip().upper()
+        if value < 0 or (value and unit != "MU"):
             raise ValueError(f"beam {number} requires a nonnegative MU meterset")
         values.append(value)
     total = sum(values)
@@ -335,48 +337,45 @@ def build_fluence(ds, sources, beams, plan, ct, transform, first, last, spacing,
         np.linspace(first, last, min(count, last - first + 1)).round().astype(int)
     )
     token = uuid4().hex[:12]
-    manager = bpy.context.window_manager
-    manager.progress_begin(first, last)
-    try:
-        with ExitStack() as rollback:
-            collection = bpy.data.collections.new("Cumulative Photon Fluence")
-            rollback.callback(bpy.data.collections.remove, collection)
-            plan.children.link(collection)
-            material = bpy.data.materials.new("Cumulative photon fluence")
-            rollback.callback(bpy.data.materials.remove, material)
-            _configure_material(material)
-            for frame, (origin, values) in _snapshots(deliveries, grid, frames):
-                errors = []
-                result = write_vdb_volume(
-                    values,
-                    (spacing,) * 3,
-                    f"fluence_{token}_{frame}.vdb",
-                    on_error=errors.append,
-                )
-                if result is None:
-                    raise RuntimeError(" ".join(errors))
-                path, obj = result
-                rollback.callback(path.unlink, missing_ok=True)
-                rollback.callback(bpy.data.volumes.remove, obj.data)
-                rollback.callback(_remove_snapshot, obj)
-                for parent in list(obj.users_collection):
-                    parent.objects.unlink(obj)
-                collection.objects.link(obj)
-                obj["medblend_is_fluence"] = True
-                obj.name = f"Fluence at frame {frame}"
-                obj.parent = ct
-                if ct is not None:
-                    obj.matrix_parent_inverse = ct.matrix_world.inverted() @ transform
-                obj.location = origin / 1000
-                obj.data.materials.append(material)
-                end = next((f for f in frames if f > frame), None)
-                times, hidden = [frame - 1, frame], [True, False]
-                if end is not None:
-                    times.append(end)
-                    hidden.append(True)
-                for prop in ("hide_viewport", "hide_render"):
-                    _curve(obj, prop, 0, times, hidden, "CONSTANT")
-                manager.progress_update(int(frame))
-            rollback.pop_all()
-    finally:
-        manager.progress_end()
+    with progress(max(len(frames) - 1, 1)) as step, ExitStack() as rollback:
+        collection = bpy.data.collections.new("Cumulative Photon Fluence")
+        rollback.callback(bpy.data.collections.remove, collection)
+        plan.children.link(collection)
+        material = bpy.data.materials.new("Cumulative photon fluence")
+        rollback.callback(bpy.data.materials.remove, material)
+        _configure_material(material)
+        for index, (frame, (origin, values)) in enumerate(
+            _snapshots(deliveries, grid, frames)
+        ):
+            step(index)
+            errors = []
+            result = write_vdb_volume(
+                values,
+                (spacing,) * 3,
+                f"fluence_{token}_{frame}.vdb",
+                on_error=errors.append,
+            )
+            if result is None:
+                raise RuntimeError(" ".join(errors))
+            path, obj = result
+            rollback.callback(path.unlink, missing_ok=True)
+            rollback.callback(bpy.data.volumes.remove, obj.data)
+            rollback.callback(_remove_snapshot, obj)
+            for parent in list(obj.users_collection):
+                parent.objects.unlink(obj)
+            collection.objects.link(obj)
+            obj["medblend_is_fluence"] = True
+            obj.name = f"Fluence at frame {frame}"
+            obj.parent = ct
+            if ct is not None:
+                obj.matrix_parent_inverse = ct.matrix_world.inverted() @ transform
+            obj.location = origin / 1000
+            obj.data.materials.append(material)
+            end = next((f for f in frames if f > frame), None)
+            times, hidden = [frame - 1, frame], [True, False]
+            if end is not None:
+                times.append(end)
+                hidden.append(True)
+            for prop in ("hide_viewport", "hide_render"):
+                _curve(obj, prop, 0, times, hidden, "CONSTANT")
+        rollback.pop_all()

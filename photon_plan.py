@@ -62,15 +62,18 @@ def _values(raw, count, name):
 def _devices(beam, warnings):
     devices = {}
     sad = getattr(beam, "SourceAxisDistance", None)
-    if sad is not None:
+    if sad not in (None, ""):
         sad = _finite_float(sad, "SourceAxisDistance")
         if sad <= 0:
             raise ValueError("SourceAxisDistance must be positive")
+    else:
+        sad = None
     for item in getattr(beam, "BeamLimitingDeviceSequence", []):
-        kind = str(getattr(item, "RTBeamLimitingDeviceType", ""))
+        kind = str(getattr(item, "RTBeamLimitingDeviceType", "") or "")
         if kind not in _DEVICE_AXES or kind in devices:
             raise ValueError(f"unsupported or duplicate beam limiting device {kind!r}")
-        pairs = int(getattr(item, "NumberOfLeafJawPairs", 0))
+        raw_pairs = getattr(item, "NumberOfLeafJawPairs", None)
+        pairs = 0 if raw_pairs in (None, "") else int(raw_pairs)
         if pairs < 1 or (not kind.startswith("MLC") and pairs != 1):
             raise ValueError(f"invalid number of {kind} leaf/jaw pairs")
         boundaries = ()
@@ -90,7 +93,7 @@ def _devices(beam, warnings):
             scale, height = 0.001, 0.0
             warnings.append(f"{kind} displayed at isocentre (no source-axis distance)")
         else:
-            if distance is None:
+            if distance in (None, ""):
                 # Distinct schematic planes keep the jaws and MLCs visible.
                 fraction = {
                     "MLCX": 0.5, "MLCX1": 0.5, "MLCX2": 0.48,
@@ -132,7 +135,8 @@ def _control_points(beam, devices):
     iso = None
     table_positions = {}
     for index, cp in enumerate(getattr(beam, "ControlPointSequence", [])):
-        if int(getattr(cp, "ControlPointIndex", index)) != index:
+        raw_index = getattr(cp, "ControlPointIndex", None)
+        if raw_index not in (None, "") and int(raw_index) != index:
             raise ValueError(f"out-of-order control point {index}")
         for name in (
             "GantryPitchAngle",
@@ -154,18 +158,23 @@ def _control_points(beam, devices):
             value = getattr(cp, name, None)
             if value not in (None, ""):
                 value = _finite_float(value, name)
-                if index and table_positions.get(name) != value:
+                if name in table_positions and table_positions[name] != value:
                     raise ValueError(f"unsupported changing {name}")
                 table_positions[name] = value
         # IsocenterPosition is Type 2C: an empty value on a later control
         # point inherits the previous isocentre, like an absent one.
         raw_iso = getattr(cp, "IsocenterPosition", None)
-        if raw_iso is not None or iso is None:
+        has_iso = raw_iso not in (None, "") and not (
+            not isinstance(raw_iso, (str, bytes))
+            and hasattr(raw_iso, "__len__")
+            and len(raw_iso) == 0
+        )
+        if has_iso or iso is None:
             iso = _values(raw_iso, 3, "IsocenterPosition")
         angles = []
         for axis, (name, direction_name, increasing) in enumerate(_ANGLES):
             raw = getattr(cp, name, None)
-            if raw is None and points:
+            if raw in (None, "") and points:
                 target = points[-1].angles[axis] % 360
             else:
                 target = _finite_float(raw, name)
@@ -177,11 +186,12 @@ def _control_points(beam, devices):
                     previous, target, direction or "NONE", increasing
                 )
             angles.append(target)
-            if hasattr(cp, direction_name):
-                directions[axis] = str(getattr(cp, direction_name))
+            raw_direction = getattr(cp, direction_name, None)
+            if raw_direction not in (None, ""):
+                directions[axis] = str(raw_direction).strip().upper()
         updated = set()
         for item in getattr(cp, "BeamLimitingDevicePositionSequence", []):
-            kind = str(getattr(item, "RTBeamLimitingDeviceType", ""))
+            kind = str(getattr(item, "RTBeamLimitingDeviceType", "") or "")
             if kind not in devices or kind in updated:
                 raise ValueError(
                     f"unexpected {kind!r} positions at control point {index}"
@@ -197,23 +207,26 @@ def _control_points(beam, devices):
                 f"missing initial device positions for {', '.join(sorted(devices.keys() - tips.keys()))}"
             )
         points.append(ControlPoint(iso, tuple(angles), tips.copy()))
-    if len(points) < 2 or len(points) != int(
-        getattr(beam, "NumberOfControlPoints", len(points))
-    ):
+    raw_count = getattr(beam, "NumberOfControlPoints", None)
+    expected_count = len(points) if raw_count in (None, "") else int(raw_count)
+    if len(points) < 2 or len(points) != expected_count:
         raise ValueError("empty or incomplete ControlPointSequence")
     return points
 
 
 def _setup(dataset, beam, warnings):
-    setups = getattr(dataset, "PatientSetupSequence", [])
+    setups = list(getattr(dataset, "PatientSetupSequence", None) or [])
     reference = getattr(beam, "ReferencedPatientSetupNumber", None)
-    if reference is not None:
+    if reference not in (None, ""):
         setups = [
-            s for s in setups if getattr(s, "PatientSetupNumber", None) == reference
+            s
+            for s in setups
+            if getattr(s, "PatientSetupNumber", None) not in (None, "")
+            and str(getattr(s, "PatientSetupNumber", "")).strip() == str(reference).strip()
         ]
         if not setups:
             raise ValueError(f"patient setup {reference} was not found")
-    codes = {str(getattr(s, "PatientPosition", "")) for s in setups}
+    codes = {str(getattr(s, "PatientPosition", "") or "").strip().upper() for s in setups}
     if len(codes) > 1:
         raise ValueError("ambiguous patient setup")
     position = next(iter(codes), "")

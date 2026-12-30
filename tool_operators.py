@@ -12,6 +12,7 @@ import pydicom
 from bpy_extras.io_utils import ImportHelper
 
 from . import isodose, presets, slice_planes, study, vdb_cleanup
+from .dicom_util import is_structure_file
 from .structure import BOTH, DEFAULT_SMOOTHING, MESH, VOLUME, list_structures, load_structures
 from .ui_utils import show_message_box
 from .volume_utils import volume_kind
@@ -124,10 +125,14 @@ class MEDBLEND_OT_Choose_Structures(bpy.types.Operator):
 
     def invoke(self, context, _event):
         try:
-            rois = list_structures(pydicom.dcmread(self.filepath))
+            dataset = pydicom.dcmread(self.filepath, stop_before_pixels=True)
         except Exception as exc:
             self.report({"ERROR"}, f"Unable to read structure file: {exc}")
             return {"CANCELLED"}
+        if not is_structure_file(dataset):
+            self.report({"ERROR"}, "Selected file is not an RT Structure Set.")
+            return {"CANCELLED"}
+        rois = list_structures(dataset)
         if not rois:
             self.report({"ERROR"}, "The file contains no structures with contours.")
             return {"CANCELLED"}
@@ -168,8 +173,17 @@ class MEDBLEND_OT_Load_Study(bpy.types.Operator, ImportHelper):
         return {"RUNNING_MODAL"}
 
     def execute(self, _context):
-        folder = Path(self.directory or "")
-        if not self.directory or not folder.is_dir():
+        # Prefer ``filepath`` over ``directory``: in Blender's file browser,
+        # highlighting a subfolder without opening it leaves ``directory`` on
+        # the parent folder and puts the chosen subfolder in ``filepath``.
+        raw = getattr(self, "filepath", "") or self.directory
+        if not raw:
+            self.report({"ERROR"}, "Select a folder containing DICOM files.")
+            return {"CANCELLED"}
+        folder = Path(bpy.path.abspath(raw))
+        if folder.is_file():
+            folder = folder.parent
+        if not folder.is_dir():
             self.report({"ERROR"}, "Select a folder containing DICOM files.")
             return {"CANCELLED"}
         if getattr(self, "_interactive", False) and not bpy.app.background:

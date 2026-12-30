@@ -56,8 +56,8 @@ class TestRelocationOnSave:
 
         target = session.project / "plan_vdb"
         assert sorted(path.name for path in moved) == ["CT.vdb", "dose.vdb"]
-        assert Path(ct.filepath) == target / "CT.vdb"
-        assert Path(dose.filepath) == target / "dose.vdb"
+        assert ct.filepath == "//plan_vdb/CT.vdb"
+        assert dose.filepath == "//plan_vdb/dose.vdb"
         assert (target / "CT.vdb").read_bytes() == b"CT.vdb"
 
     def test_a_second_save_copies_nothing_more(self, session):
@@ -77,7 +77,7 @@ class TestRelocationOnSave:
         volume_utils.relocate_session_volumes(str(session.project / "plan.blend"))
 
         assert (target / "CT.vdb").read_bytes() == b"earlier import"
-        assert Path(ct.filepath) == target / "CT_1.vdb"
+        assert ct.filepath == "//plan_vdb/CT_1.vdb"
 
     def test_volumes_sharing_one_file_share_one_copy(self, session):
         first = session.add("CT.vdb")
@@ -87,7 +87,17 @@ class TestRelocationOnSave:
         moved = volume_utils.relocate_session_volumes(str(session.project / "plan.blend"))
 
         assert len(moved) == 1
-        assert first.filepath == second.filepath
+        assert first.filepath == second.filepath == "//plan_vdb/CT.vdb"
+
+    def test_cross_directory_save_as_avoids_relative_rebase_corruption(self, session, monkeypatch, tmp_path):
+        other_dir = tmp_path / "other"
+        other_dir.mkdir()
+        monkeypatch.setattr(bpy.data, "filepath", str(other_dir / "old.blend"), raising=False)
+        ct = session.add("CT.vdb")
+
+        volume_utils.relocate_session_volumes(str(session.project / "plan.blend"))
+
+        assert Path(ct.filepath) == session.project / "plan_vdb" / "CT.vdb"
 
     def test_files_medblend_did_not_write_are_left_alone(self, session):
         foreign = session.add("smoke.vdb", generated=False)
@@ -137,7 +147,8 @@ class TestRelocationOnSave:
         moved = volume_utils.relocate_session_volumes(str(session.project / "plan.blend"))
 
         assert [path.name for path in moved] == ["dose.vdb"]
-        assert Path(dose.filepath).parent == session.project / "plan_vdb"
+        assert dose.filepath == "//plan_vdb/dose.vdb"
+        assert (session.project / "plan_vdb" / "dose.vdb").is_file()
         assert len(messages) == 1 and "disk full" in messages[0]
 
 
