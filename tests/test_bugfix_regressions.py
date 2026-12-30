@@ -211,6 +211,29 @@ class TestFolderPickers:
         assert calls == [("EXEC_DEFAULT", {"directory": str(sub)})]
 
 
+    def test_invalid_highlighted_folder_does_not_fall_back_to_parent(self, tmp_path, monkeypatch):
+        prefs = SimpleNamespace(vdb_temp_dir="unchanged")
+        addon = SimpleNamespace(preferences=prefs)
+        context = SimpleNamespace(
+            preferences=SimpleNamespace(addons=SimpleNamespace(get=lambda _n: addon))
+        )
+        calls = []
+        monkeypatch.setattr(
+            tool_operators.bpy, "ops",
+            SimpleNamespace(medblend=SimpleNamespace(import_study=lambda *a, **kw: calls.append(kw))),
+        )
+        for op, ctx in (
+            (MedBlend.MEDBLEND_OT_Select_Vdb_Temp_Dir(), context),
+            (tool_operators.MEDBLEND_OT_Load_Study(), None),
+        ):
+            op.directory = str(tmp_path)
+            op.filepath = str(tmp_path / "not_a_directory")
+            op.report = lambda *_a: None
+            assert op.execute(ctx) == {"CANCELLED"}
+        assert prefs.vdb_temp_dir == "unchanged"
+        assert not calls
+
+
 # ---------------------------------------------------------------------------
 # 4. Empty optional DICOM attributes in photon plans and fluence
 # ---------------------------------------------------------------------------
@@ -482,6 +505,25 @@ class TestSlicePlanesFixes:
 
         for key, store in stores.items():
             assert len(store) == 0, f"leaked {key}: {store}"
+
+    def test_slice_material_construction_failure_removes_partial_datablock(self, monkeypatch):
+        class MaterialStore(list):
+            def new(self, name):
+                def fail():
+                    raise RuntimeError("could not configure nodes")
+                material = SimpleNamespace(
+                    name=name, node_tree=SimpleNamespace(
+                        nodes=SimpleNamespace(clear=fail), links=SimpleNamespace()
+                    )
+                )
+                self.append(material)
+                return material
+
+        materials = MaterialStore()
+        monkeypatch.setattr(bpy.data, "materials", materials)
+        with pytest.raises(RuntimeError, match="could not configure nodes"):
+            slice_planes._slice_material("Axial slice", object())
+        assert not materials
 
     def test_update_plane_clamps_out_of_range_settings_index(self, monkeypatch):
         array = np.zeros((5, 4, 4), dtype=np.float32)

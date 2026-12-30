@@ -14,7 +14,7 @@ from bpy_extras.io_utils import ImportHelper
 from . import isodose, presets, slice_planes, study, vdb_cleanup
 from .dicom_util import is_structure_file
 from .structure import BOTH, DEFAULT_SMOOTHING, MESH, VOLUME, list_structures, load_structures
-from .ui_utils import show_message_box
+from .ui_utils import selected_folder, show_message_box
 from .volume_utils import volume_kind
 
 REPRESENTATION_ITEMS = (
@@ -173,18 +173,10 @@ class MEDBLEND_OT_Load_Study(bpy.types.Operator, ImportHelper):
         return {"RUNNING_MODAL"}
 
     def execute(self, _context):
-        # Prefer ``filepath`` over ``directory``: in Blender's file browser,
-        # highlighting a subfolder without opening it leaves ``directory`` on
-        # the parent folder and puts the chosen subfolder in ``filepath``.
-        raw = getattr(self, "filepath", "") or self.directory
-        if not raw:
-            self.report({"ERROR"}, "Select a folder containing DICOM files.")
-            return {"CANCELLED"}
-        folder = Path(bpy.path.abspath(raw))
-        if folder.is_file():
-            folder = folder.parent
-        if not folder.is_dir():
-            self.report({"ERROR"}, "Select a folder containing DICOM files.")
+        try:
+            folder = selected_folder(getattr(self, "filepath", ""), self.directory)
+        except (ValueError, OSError) as exc:
+            self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
         if getattr(self, "_interactive", False) and not bpy.app.background:
             # The dialog does the import, and adds its own undo step.
