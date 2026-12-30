@@ -129,9 +129,9 @@ The proton importer supports the eight axial patient positions. It skips beams w
 
 ### Save and move the scene
 
-CT, dose and ROI volumes read their voxel data from external VDB files. With the default settings, saving `study.blend` keeps those files in **`study_vdb/`** beside the scene. If you imported into an unsaved scene, MedBlend copies the temporary VDBs there on the first save. **Move or share the folder together with the .blend file.**
+CT, dose and ROI volumes read their voxel data from external VDB files. With the default settings, saving `study.blend` keeps those files in **`study_vdb/`** beside the scene. If you imported into an unsaved scene, MedBlend copies the temporary VDBs there on the first save. Save As (including Save Copy) copies the previous project's generated VDBs into the new project’s own sibling VDB directory, leaving the original files intact. Keep Blender’s **Remap Relative Paths** option enabled. If you save without remapping, or save across Windows drives, MedBlend may need to correct the live paths after saving; save again if warned. For Save Copy with remapping disabled or across drives, open the copy and verify its VDB paths before moving it. **Move or share the folder together with the .blend file.**
 
-If you choose a **VDB Temp Directory** in the Medical sidebar or extension preferences, MedBlend writes the volumes there instead. Keep that directory accessible when reopening the scene. Each import creates uniquely named files.
+If you choose a **VDB Temp Directory** in the Medical sidebar or extension preferences, MedBlend writes the volumes there instead. Keep that directory accessible when reopening the scene. Each import creates uniquely named files. External custom-directory files and library-linked volumes are not copied by Save As.
 
 **Delete Unused Files**, at the bottom of the sidebar, lists the VDB files MedBlend generated that the open scene no longer uses, and deletes them after you confirm. It cannot be undone, and older copies or backups of the scene may still need those files. Save the scene first.
 
@@ -296,3 +296,7 @@ https://github.com/drmichaeldouglass/MedBlend
 DOI: 10.5281/zenodo.10633327
 
 ## References
+
+### Interactive folder picker regression
+
+With the extension installed and enabled, run `blender --python tests/blender_folder_picker_manual.py` (without `--background`). Follow the console prompts to single-click the highlighted child folder in each of the two actual file selectors, without double-clicking into it. The harness verifies the selected VDB directory and the exact directory passed to the DICOM study scanner, then restores the preference. It uses empty synthetic folders, not patient data. The automated Blender integration tests separately cover the operators with both real RNA path properties populated, as well as STL winding and Save Copy portability.

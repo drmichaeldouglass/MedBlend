@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -40,6 +41,39 @@ def edge_use(mesh):
         for key in polygon.edge_keys:
             counts[key] = counts.get(key, 0) + 1
     return set(counts.values())
+
+
+def assert_stl_export(obj, filepath):
+    """Read the exported triangles, checking world position and orientation."""
+    bpy.context.view_layer.update()
+    world = np.array([tuple(obj.matrix_world @ vertex.co) for vertex in obj.data.vertices])
+    select(obj)
+    assert bpy.ops.wm.stl_export(
+        filepath=str(filepath), export_selected_objects=True, ascii_format=False,
+        global_scale=1.0, use_scene_unit=False, forward_axis="Y", up_axis="Z",
+    ) == {"FINISHED"}
+    data = filepath.read_bytes()
+    count = struct.unpack_from("<I", data, 80)[0]
+    assert count > 0 and len(data) == 84 + 50 * count
+    # Each binary STL facet has a normal, three vertices and an attribute word.
+    dtype = np.dtype([("normal", "<f4", (3,)), ("vertices", "<f4", (3, 3)), ("attribute", "<u2")])
+    vertices = np.frombuffer(data, dtype=dtype, offset=84, count=count)["vertices"].astype(float)
+    flat = vertices.reshape(-1, 3)
+    np.testing.assert_allclose(flat.min(axis=0), world.min(axis=0), atol=1e-7)
+    np.testing.assert_allclose(flat.max(axis=0), world.max(axis=0), atol=1e-7)
+    # Use a nearby reference origin to avoid cancellation from patient offsets.
+    triangles = vertices - world.mean(axis=0)
+    a, b, c = triangles.transpose(1, 0, 2)
+    volume = np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6
+    import bmesh
+
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    local_volume = bm.calc_volume(signed=True)
+    bm.free()
+    expected = local_volume * obj.matrix_world.to_3x3().determinant()
+    assert volume > 0 and expected > 0, (obj.name, volume, expected)
+    np.testing.assert_allclose(volume, expected, rtol=1e-3, atol=1e-12)
 
 
 def write_enhanced(path):
@@ -106,7 +140,21 @@ with tempfile.TemporaryDirectory() as folder:
     assert [(roi["name"], roi["selected"]) for roi in items[2].rois] == [
         ("PTV 70/35", True), ("Couch", False)
     ]
-    assert bpy.ops.medblend.load_study(directory=str(folder)) == {"FINISHED"}
+    # Exercise real registered RNA properties with both parent and highlighted
+    # folder supplied, as the interactive file selector may do.
+    other = folder / "other_patient"
+    other.mkdir()
+    phantom.write_images(other, "HFS", generate_uid())
+    assert bpy.ops.medblend.load_study(directory=str(folder), filepath=str(folder / "a")) == {"FINISHED"}
+    prefs = bpy.context.preferences.addons["bl_ext.user_default.medblend"].preferences
+    previous = prefs.vdb_temp_dir
+    try:
+        assert bpy.ops.medblend.select_vdb_temp_dir(
+            directory=str(folder), filepath=str(other)
+        ) == {"FINISHED"}
+        assert Path(prefs.vdb_temp_dir) == other
+    finally:
+        prefs.vdb_temp_dir = previous
     (image,), (dose,), (roi,) = of_kind("IMAGE"), of_kind("DOSE"), of_kind("STRUCTURE")
 
     # Choosing structures and importing them as closed meshes.
@@ -129,6 +177,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert 0.8 * expected < volume < 1.2 * expected, (volume, expected)
     bpy.context.view_layer.update()
     assert couch.matrix_world.to_3x3().determinant() > 0, "structure mesh is inside-out"
+    assert_stl_export(couch, folder / "couch.stl")
 
     # Presets leave dose and structures alone, even when selected with an image.
     before = [list(obj.data.materials) for obj in (dose, roi)]
@@ -150,6 +199,8 @@ with tempfile.TemporaryDirectory() as folder:
         if obj.get("medblend_isodose_value"):
             assert obj.parent == dose and edge_use(obj.data) == {2}
             assert obj.matrix_world.to_3x3().determinant() > 0, "isodose mesh is inside-out"
+            assert_stl_export(obj, folder / f"isodose-{obj['medblend_isodose_value']:g}.stl")
+    select(dose)
     with contextlib.suppress(RuntimeError):
         assert bpy.ops.medblend.create_isodoses(levels="ninety") == {"CANCELLED"}
 
@@ -181,6 +232,28 @@ with tempfile.TemporaryDirectory() as folder:
     np.testing.assert_allclose(pixels(plane), edge, atol=1e-6)
     plane.medblend_slice.index = target_slice
     np.testing.assert_allclose(pixels(plane), target, atol=1e-6)
+
+    # Save As to a different (nested) directory, then move the new project
+    # as a pair. Its VDBs must read independently of the original scene.
+    originals = {obj.name: (Path(bpy.path.abspath(obj.data.filepath)), read_volume_array(obj)[0].copy())
+                 for obj in bpy.data.objects if obj.type == "VOLUME" and volume_kind(obj)}
+    copy_scene = folder / "archive" / "nested" / "copy.blend"
+    copy_scene.parent.mkdir(parents=True)
+    bpy.ops.wm.save_as_mainfile(filepath=str(copy_scene), relative_remap=True, copy=True)
+    assert bpy.data.filepath == str(scene)
+    for obj_name, (original_path, _voxels) in originals.items():
+        assert Path(bpy.path.abspath(bpy.data.objects[obj_name].data.filepath)) == original_path
+        assert original_path.is_file()
+    moved = folder / "moved_archive"
+    copy_scene.parent.rename(moved)
+    bpy.ops.wm.open_mainfile(filepath=str(moved / "copy.blend"))
+    for obj_name, (original_path, values) in originals.items():
+        obj = bpy.data.objects[obj_name]
+        assert obj.data.filepath.startswith("//copy_vdb/")
+        assert Path(bpy.path.abspath(obj.data.filepath)).parent == moved / "copy_vdb"
+        np.testing.assert_array_equal(read_volume_array(obj)[0], values)
+        assert original_path.is_file()
+    bpy.ops.wm.open_mainfile(filepath=str(scene))
 
     # Cleanup: only MedBlend's own, unused files go, and only once saved.
     vdb_dir = scene.parent / "scan_vdb"

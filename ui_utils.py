@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from pathlib import Path
 
 import bpy
 
@@ -46,3 +47,16 @@ def show_message_box(message: str = "", title: str = "Message", icon: str = "INF
         bpy.context.window_manager.popup_menu(draw, title=title, icon=icon)
     except Exception:
         print(f"MedBlend [{title}] {message}")
+
+
+def selected_folder(filepath: str, directory: str) -> Path:
+    """Resolve the selected item rather than silently scanning its parent."""
+    raw = filepath or directory
+    if not raw:
+        raise ValueError("No directory was selected.")
+    folder = Path(bpy.path.abspath(raw))
+    if folder.is_file():
+        folder = folder.parent
+    if not folder.is_dir():
+        raise ValueError("Select an existing directory.")
+    return folder

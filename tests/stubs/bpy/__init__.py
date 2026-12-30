@@ -124,6 +124,8 @@ class data:
 class _Handlers:
     def __init__(self):
         self.save_pre = []
+        self.save_post = []
+        self.save_post_fail = []
 
     @staticmethod
     def persistent(func):

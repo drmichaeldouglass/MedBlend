@@ -136,20 +136,24 @@ def update_plane(obj) -> None:
 
 def _slice_material(name: str, image) -> bpy.types.Material:
     material = bpy.data.materials.new(name)
-    if getattr(material, "node_tree", None) is None:
-        material.use_nodes = True
-    nodes, links = material.node_tree.nodes, material.node_tree.links
-    nodes.clear()
-    texture = nodes.new("ShaderNodeTexImage")
-    texture.image = image
-    texture.extension = "EXTEND"
-    # Emission keeps the greys independent of the scene's lights.
-    emission = nodes.new("ShaderNodeEmission")
-    emission.location = (300, 0)
-    output = nodes.new("ShaderNodeOutputMaterial")
-    output.location = (500, 0)
-    links.new(texture.outputs["Color"], emission.inputs["Color"])
-    links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    try:
+        if getattr(material, "node_tree", None) is None:
+            material.use_nodes = True
+        nodes, links = material.node_tree.nodes, material.node_tree.links
+        nodes.clear()
+        texture = nodes.new("ShaderNodeTexImage")
+        texture.image = image
+        texture.extension = "EXTEND"
+        # Emission keeps the greys independent of the scene's lights.
+        emission = nodes.new("ShaderNodeEmission")
+        emission.location = (300, 0)
+        output = nodes.new("ShaderNodeOutputMaterial")
+        output.location = (500, 0)
+        links.new(texture.outputs["Color"], emission.inputs["Color"])
+        links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    except Exception:
+        bpy.data.materials.remove(material)
+        raise
     return material
 
 

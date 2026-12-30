@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Tuple
@@ -163,35 +164,44 @@ def _is_inside(path: Path, directory: Path) -> bool:
     return True
 
 
+def _path_for_save(destination: Path, old_blend, target_blend: Path) -> str:
+    """Use the pre-save base so Blender's default Remap Relative Paths works.
+
+    On the first save there is no old base. On Windows, paths on different
+    drives cannot be made relative to one another until after the save.
+    """
+    base = Path(old_blend).resolve().parent if old_blend else target_blend.parent
+    try:
+        return "//" + Path(os.path.relpath(destination, base)).as_posix()
+    except ValueError:
+        return str(destination)
+
+
 def relocate_session_volumes(blend_path) -> list[Path]:
-    """Copy generated VDB files out of the session temp directory on save.
+    """Keep session and project-owned VDB files beside the saved project.
 
-    Blender volume objects read their voxels from the VDB file on disk, and
-    Blender deletes its session temporary directory on exit. A scene imported
-    before its first save therefore pointed at files that were gone by the
-    next time it was opened, leaving every volume empty. Called from a
-    ``save_pre`` handler with the path being saved to, this copies each such
-    file into :func:`blend_vdb_dir` and repoints the datablock, so the paths
-    written into the .blend outlive the session.
+    Save As copies the old project's volumes, never moves them: the original
+    scene and backups may still need them. External/custom-directory volumes
+    and linked library data are not taken over. Existing relative paths are
+    based on the current .blend until Blender remaps them during Save As.
 
-    Returns the new file paths. A file that cannot be copied is left where it
-    is and reported, rather than failing the save.
+    Returns the new file paths; copy errors leave the original path intact.
     """
 
     destination_dir = blend_vdb_dir(blend_path)
-    session_dir = getattr(bpy.app, "tempdir", "")
-    if destination_dir is None or not session_dir:
+    if destination_dir is None:
         return []
 
     try:
-        session_dir = Path(session_dir).resolve()
         target_blend = Path(str(blend_path)).resolve()
-        # Saves into the session directory itself are Blender's own scratch
-        # files; relocating next to those would not outlive the session.
-        if _is_inside(target_blend, session_dir):
+        destination_dir = destination_dir.resolve()
+        raw_session = getattr(bpy.app, "tempdir", "")
+        session_dir = Path(raw_session).resolve() if raw_session else None
+        if session_dir is not None and _is_inside(target_blend, session_dir):
             return []
         old_blend = getattr(bpy.data, "filepath", "")
-        use_relative = not old_blend or Path(old_blend).resolve().parent == target_blend.parent
+        old_dir = blend_vdb_dir(old_blend)
+        old_dir = old_dir.resolve() if old_dir is not None else None
     except OSError:
         return []
 
@@ -202,27 +212,37 @@ def relocate_session_volumes(blend_path) -> list[Path]:
             if not volume.get(GENERATED_VDB_KEY) or getattr(volume, "library", None):
                 continue
             source = Path(bpy.path.abspath(volume.filepath)).resolve()
-            if not _is_inside(source, session_dir) or not source.is_file():
+            if not source.is_file():
+                continue
+            # Existing target files need no copy. Normalising them also repairs
+            # legacy absolute paths on an ordinary save.
+            if source.parent == destination_dir:
+                volume.filepath = _path_for_save(source, old_blend, target_blend)
+                continue
+            in_session = session_dir is not None and _is_inside(source, session_dir)
+            in_old_project = old_dir is not None and _is_inside(source, old_dir)
+            if not (in_session or in_old_project):
                 continue
 
             destination = relocated.get(source)
             if destination is None:
                 destination_dir.mkdir(parents=True, exist_ok=True)
                 destination = _unique_path(destination_dir, source.name)
-                shutil.copy2(source, destination)
+                try:
+                    shutil.copy2(source, destination)
+                except OSError:
+                    # A failed copy can leave a partial VDB at the target.
+                    destination.unlink(missing_ok=True)
+                    raise
                 relocated[source] = destination
-            volume.filepath = (
-                f"//{destination_dir.name}/{destination.name}"
-                if use_relative
-                else str(destination)
-            )
+            volume.filepath = _path_for_save(destination, old_blend, target_blend)
         except Exception as exc:
             errors.append(f"{getattr(volume, 'name', '?')}: {exc}")
 
     if errors:
         show_message_box(
-            "Some volume files could not be copied next to the .blend file and "
-            "will be missing when it is reopened: " + "; ".join(errors[:3]),
+            "Some volume files could not be copied next to the .blend file; "
+            "keep the original files accessible: " + "; ".join(errors[:3]),
             "Warning",
             "ERROR",
         )
@@ -677,8 +697,8 @@ def write_vdb_volume(
             imported_obj.data[GENERATED_VDB_KEY] = True
             imported_obj[GRID_SHAPE_KEY] = [int(size) for size in voxels.shape]
             # A file written beside a saved .blend is referenced relative to
-            # it, so the two can be moved together. Blender only rewrites
-            # absolute paths on Save As, not on a plain save.
+            # it, so the two can be moved together. Blender remaps relative
+            # paths on Save As when Remap Relative Paths is enabled.
             blend_dir = blend_vdb_dir(getattr(bpy.data, "filepath", ""))
             if blend_dir is not None and _is_inside(output_path.resolve(), blend_dir.resolve()):
                 imported_obj.data.filepath = bpy.path.relpath(str(output_path))

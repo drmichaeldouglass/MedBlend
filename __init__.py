@@ -32,7 +32,8 @@ from .volume_materials import (
     DEFAULT_EMISSION_STRENGTH,
     apply_volume_preset,
 )
-from .volume_utils import relocate_session_volumes, volume_kind
+from .ui_utils import selected_folder, show_message_box
+from .volume_utils import GENERATED_VDB_KEY, relocate_session_volumes, volume_kind
 
 
 def _get_prefs(context) -> Optional[bpy.types.AddonPreferences]:
@@ -249,17 +250,11 @@ class MEDBLEND_OT_Select_Vdb_Temp_Dir(bpy.types.Operator):
         if not prefs:
             self.report({"ERROR"}, "MedBlend preferences are not available.")
             return {"CANCELLED"}
-        # Path("") is Path("."), so accepting an empty selection would quietly
-        # point the VDB directory at Blender's working directory. In Blender's
-        # file browser, ``directory`` is always the open folder while
-        # ``filepath`` holds the highlighted item, so prefer ``filepath``.
-        raw = self.filepath or self.directory
-        if not raw:
-            self.report({"ERROR"}, "No directory was selected.")
+        try:
+            selected_dir = selected_folder(self.filepath, self.directory)
+        except (ValueError, OSError) as exc:
+            self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
-        selected_dir = Path(bpy.path.abspath(raw))
-        if selected_dir.is_file():
-            selected_dir = selected_dir.parent
         prefs.vdb_temp_dir = str(selected_dir)
         return {"FINISHED"}
 
@@ -444,15 +439,75 @@ def _draw_file_import_menu(self, _context):
         self.layout.operator(operator_id, text=label)
 
 
+# Save Copy must not repoint the working scene at the copy's VDB files.
+# Keep original paths until Blender reports the save's outcome.
+_pending_vdb_paths = []
+
+
 @bpy.app.handlers.persistent
 def _relocate_volumes_on_save(filepath, *_args):
     """Keep generated VDB files alive past the session they were made in."""
-
+    _pending_vdb_paths.clear()
     try:
+        original = [
+            (volume, volume.filepath)
+            for volume in bpy.data.volumes
+            if volume.get(GENERATED_VDB_KEY) and not volume.library
+        ]
         relocate_session_volumes(filepath)
+        old_blend = bpy.data.filepath
+        base = Path(old_blend or filepath).resolve().parent
+        for volume, previous in original:
+            current = volume.filepath
+            if current == previous:
+                continue
+            expected = (base / current[2:] if current.startswith("//") else Path(current)).resolve()
+            _pending_vdb_paths.append((volume, previous, expected))
     except Exception as exc:
-        # A handler that raises would be reported against the save itself.
         print(f"MedBlend: could not relocate volume files: {exc}")
+
+
+def _restore_vdb_paths():
+    for volume, previous, _expected in _pending_vdb_paths:
+        try:
+            volume.filepath = previous
+        except (ReferenceError, RuntimeError) as exc:
+            print(f"MedBlend: could not restore VDB path: {exc}")
+    _pending_vdb_paths.clear()
+
+
+@bpy.app.handlers.persistent
+def _restore_vdb_paths_after_failed_save(_filepath, *_args):
+    _restore_vdb_paths()
+
+
+@bpy.app.handlers.persistent
+def _finish_vdb_save(filepath, *_args):
+    """Restore working paths after Save Copy; check Blender's relative remap."""
+    if not _pending_vdb_paths:
+        return
+    if not bpy.data.filepath or Path(bpy.data.filepath).resolve() != Path(filepath).resolve():
+        _restore_vdb_paths()
+        return
+    repaired = False
+    try:
+        for volume, _previous, expected in _pending_vdb_paths:
+            desired = bpy.path.relpath(str(expected), start=str(Path(filepath).resolve().parent))
+            if (Path(bpy.path.abspath(volume.filepath)).resolve() != expected
+                    or not volume.filepath.startswith("//")):
+                volume.filepath = desired
+                repaired = True
+    except Exception as exc:
+        print(f"MedBlend: could not verify saved VDB paths: {exc}")
+    finally:
+        _pending_vdb_paths.clear()
+    if repaired:
+        show_message_box(
+            "Blender did not remap all VDB paths. The working scene has been "
+            "corrected; save it again before moving the project. Enable "
+            "Remap Relative Paths when using Save As.",
+            "Warning", "ERROR",
+        )
 
 
 classes: tuple[type, ...] = (
@@ -483,13 +538,24 @@ def register():
 
     bpy.types.TOPBAR_MT_file_import.append(_draw_file_import_menu)
 
-    if _relocate_volumes_on_save not in bpy.app.handlers.save_pre:
-        bpy.app.handlers.save_pre.append(_relocate_volumes_on_save)
+    for handlers, callback in (
+        (bpy.app.handlers.save_pre, _relocate_volumes_on_save),
+        (bpy.app.handlers.save_post, _finish_vdb_save),
+        (bpy.app.handlers.save_post_fail, _restore_vdb_paths_after_failed_save),
+    ):
+        if callback not in handlers:
+            handlers.append(callback)
 
 
 def unregister():
-    if _relocate_volumes_on_save in bpy.app.handlers.save_pre:
-        bpy.app.handlers.save_pre.remove(_relocate_volumes_on_save)
+    for handlers, callback in (
+        (bpy.app.handlers.save_pre, _relocate_volumes_on_save),
+        (bpy.app.handlers.save_post, _finish_vdb_save),
+        (bpy.app.handlers.save_post_fail, _restore_vdb_paths_after_failed_save),
+    ):
+        if callback in handlers:
+            handlers.remove(callback)
+    _pending_vdb_paths.clear()
 
     try:
         bpy.types.TOPBAR_MT_file_import.remove(_draw_file_import_menu)
