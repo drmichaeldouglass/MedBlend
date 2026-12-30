@@ -23,11 +23,12 @@ from .multiframe import expand_frames, select_volume
 from .node_groups import apply_structure_material
 from .presets import srgb_to_linear
 from .progress import progress
-from .surfaces import extract_surface, new_mesh, smooth_surface, surface_material
+from .surfaces import extract_surface, mirror_surface_x, new_mesh, smooth_surface, surface_material
 from .ui_utils import show_message_box
 from .volume_utils import (
     _link_object_to_context_collection,
     align_object_to_ct_frame,
+    ct_patient_to_world,
     find_ct_anchor,
     set_object_patient_transform,
     write_vdb_volume,
@@ -149,7 +150,7 @@ def _load_reference_image_slices(
         image_frame = getattr(ds, "FrameOfReferenceUID", None)
         if frame_uid and image_frame and image_frame != frame_uid:
             continue
-        sop_uid = str(getattr(ds, "SOPInstanceUID", ""))
+        sop_uid = str(getattr(ds, "SOPInstanceUID", "") or "")
         frames = [
             frame
             for frame in expand_frames(ds)
@@ -752,13 +753,48 @@ def _place_structure(obj, ct_anchor, roi_origin, geometry) -> None:
     )
 
 
-def _new_structure_mesh(mask, spacing, roi_name: str, color, smoothing: int):
+def _is_left_handed_placement(ct_anchor, geometry) -> bool:
+    """Return ``True`` when the structure placement matrix has negative determinant."""
+
+    basis_det = float(np.linalg.det(np.asarray(geometry["vdb_basis"], dtype=float)))
+    if ct_anchor is not None:
+        patient_to_world = ct_patient_to_world(ct_anchor)
+        if patient_to_world is not None:
+            linear = np.array([list(row)[:3] for row in patient_to_world][:3], dtype=float)
+            world_det = float(np.linalg.det(linear))
+            if world_det != 0.0:
+                return basis_det * world_det < 0.0
+    return basis_det < 0.0
+
+
+def _right_handed_mesh_geometry(ct_anchor, geometry) -> tuple[dict, bool]:
+    """Return ``(placement geometry, mirrored)`` with positive world determinant."""
+
+    if not _is_left_handed_placement(ct_anchor, geometry):
+        return geometry, False
+    mirrored_basis = np.asarray(geometry["vdb_basis"], dtype=float).copy()
+    mirrored_basis[:, 0] = -mirrored_basis[:, 0]
+    return (
+        {
+            **geometry,
+            "vdb_basis": mirrored_basis,
+            "slice_axis_dir": -np.asarray(geometry["slice_axis_dir"], dtype=float),
+        },
+        True,
+    )
+
+
+def _new_structure_mesh(
+    mask, spacing, roi_name: str, color, smoothing: int, *, mirror_x: bool = False
+):
     """Create the surface of a mask in the same local space as its volume."""
 
     points, quads = extract_surface(mask, spacing, 0.5)
     if not len(quads):
         raise ValueError("no surface could be extracted")
     points = smooth_surface(points, quads, smoothing)
+    if mirror_x:
+        points, quads = mirror_surface_x(points, quads)
     mesh = new_mesh(roi_name, points, quads)
     mesh.materials.append(
         surface_material(f"MedBlend Surface - {roi_name}", color or _DEFAULT_MESH_COLOR)
@@ -811,6 +847,7 @@ def load_structures(
     spacing = geometry["spacing"]
     frame_uid = _get_structure_frame_uid(dicom_structure)
     ct_anchor = find_ct_anchor(frame_uid)
+    mesh_geometry, mirror_mesh = _right_handed_mesh_geometry(ct_anchor, geometry)
 
     imported_count = 0
     failed_names: list[str] = []
@@ -845,7 +882,7 @@ def load_structures(
                 # ROIDisplayColor is an sRGB display colour; Blender wants
                 # scene-linear for both the object and its material.
                 color = _scene_linear_color(display_color) if display_color else None
-                objects = []
+                placed: list[tuple[bpy.types.Object, dict]] = []
                 if representation in (VOLUME, BOTH):
                     result = write_vdb_volume(
                         cropped, spacing, f"{roi_name}.vdb", on_error=write_errors.append
@@ -857,23 +894,28 @@ def load_structures(
                     _output_path, volume_object = result
                     _name_after_roi(volume_object, roi_name)
                     apply_structure_material(volume_object, roi_name, color)
-                    objects.append(volume_object)
+                    placed.append((volume_object, geometry))
                 if representation in (MESH, BOTH):
                     name = roi_name if representation == MESH else f"{roi_name} mesh"
                     try:
-                        objects.append(
-                            _new_structure_mesh(cropped, spacing, name, color, smoothing)
+                        placed.append(
+                            (
+                                _new_structure_mesh(
+                                    cropped, spacing, name, color, smoothing, mirror_x=mirror_mesh
+                                ),
+                                mesh_geometry,
+                            )
                         )
                     except Exception as exc:
                         write_errors.append(f"{roi_name}: {exc}")
                         failed_names.append(roi_name)
 
-                for obj in objects:
+                for obj, placement_geometry in placed:
                     if color:
                         obj.color = color
                     obj["medblend_roi_name"] = roi_name
-                    _place_structure(obj, ct_anchor, roi_origin, geometry)
-                if objects:
+                    _place_structure(obj, ct_anchor, roi_origin, placement_geometry)
+                if placed:
                     imported_count += 1
     except Exception as exc:
         # Structures imported before the failure are already in the scene, so

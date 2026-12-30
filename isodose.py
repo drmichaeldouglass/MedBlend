@@ -11,7 +11,7 @@ import numpy as np
 
 from .presets import srgb_to_linear
 from .progress import progress
-from .surfaces import extract_surface, new_mesh, surface_material
+from .surfaces import extract_surface, mirror_surface_x, new_mesh, surface_material
 from .volume_utils import read_volume_array
 
 PERCENT, GY = "PERCENT", "GY"
@@ -114,6 +114,11 @@ def _add_legend(collection, dose_obj, shape, spacing_mm, title: str, rows) -> No
         add_text(label, (x + 3 * half, y, z))
 
 
+def _has_negative_determinant(matrix) -> bool:
+    linear = np.array([list(row)[:3] for row in matrix][:3], dtype=float)
+    return float(np.linalg.det(linear)) < 0.0
+
+
 def create_isodoses(
     dose_obj, levels, unit: str = PERCENT, reference: float = 0.0,
     opacity: float = 0.35, legend: bool = True,
@@ -131,6 +136,7 @@ def create_isodoses(
     )
     array, spacing = read_volume_array(dose_obj)
     bpy.context.view_layer.update()
+    mirror = _has_negative_determinant(dose_obj.matrix_world)
 
     built, missing = [], []
     with progress(len(resolved)) as step:
@@ -140,6 +146,8 @@ def create_isodoses(
             if not len(quads):
                 missing.append(label)
                 continue
+            if mirror:
+                points, quads = mirror_surface_x(points, quads)
             built.append((value, label, level_color(index, len(resolved)), points, quads))
     if not built:
         raise ValueError("None of the levels are reached in this dose grid.")
@@ -154,6 +162,9 @@ def create_isodoses(
         obj = bpy.data.objects.new(mesh.name, mesh)
         collection.objects.link(obj)
         obj.parent = dose_obj
+        if mirror:
+            # Cancel the dose grid's reflection so world-space normals face outwards.
+            obj.scale = (-1.0, 1.0, 1.0)
         obj["medblend_isodose_value"] = value
         # The key is opaque: a see-through swatch would not match any surface.
         rows.append((label, surface_material(f"Legend {label}", (*color, 1.0))))

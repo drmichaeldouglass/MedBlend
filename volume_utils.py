@@ -185,10 +185,13 @@ def relocate_session_volumes(blend_path) -> list[Path]:
 
     try:
         session_dir = Path(session_dir).resolve()
+        target_blend = Path(str(blend_path)).resolve()
         # Saves into the session directory itself are Blender's own scratch
         # files; relocating next to those would not outlive the session.
-        if _is_inside(Path(str(blend_path)).resolve(), session_dir):
+        if _is_inside(target_blend, session_dir):
             return []
+        old_blend = getattr(bpy.data, "filepath", "")
+        use_relative = not old_blend or Path(old_blend).resolve().parent == target_blend.parent
     except OSError:
         return []
 
@@ -208,7 +211,11 @@ def relocate_session_volumes(blend_path) -> list[Path]:
                 destination = _unique_path(destination_dir, source.name)
                 shutil.copy2(source, destination)
                 relocated[source] = destination
-            volume.filepath = str(destination)
+            volume.filepath = (
+                f"//{destination_dir.name}/{destination.name}"
+                if use_relative
+                else str(destination)
+            )
         except Exception as exc:
             errors.append(f"{getattr(volume, 'name', '?')}: {exc}")
 
@@ -254,17 +261,30 @@ def resolve_temp_path(target_name: str) -> Path:
 #: Custom property recording the order CT volumes were imported in.
 CT_IMPORT_INDEX_KEY = "medblend_ct_import_index"
 
+#: Custom property recording the order dose volumes were imported in.
+DOSE_IMPORT_INDEX_KEY = "medblend_dose_import_index"
+
+
+def _next_import_index(key: str) -> int:
+    highest = 0
+    for obj in bpy.data.objects:
+        try:
+            highest = max(highest, int(obj.get(key, 0)))
+        except (TypeError, ValueError):
+            continue
+    return highest + 1
+
 
 def next_ct_import_index() -> int:
     """Return an import index one past the highest already in the scene."""
 
-    highest = 0
-    for obj in bpy.data.objects:
-        try:
-            highest = max(highest, int(obj.get(CT_IMPORT_INDEX_KEY, 0)))
-        except (TypeError, ValueError):
-            continue
-    return highest + 1
+    return _next_import_index(CT_IMPORT_INDEX_KEY)
+
+
+def next_dose_import_index() -> int:
+    """Return a dose import index one past the highest already in the scene."""
+
+    return _next_import_index(DOSE_IMPORT_INDEX_KEY)
 
 
 def find_ct_anchor(frame_uid: str) -> Optional[bpy.types.Object]:
@@ -514,7 +534,12 @@ def read_volume_array(obj: bpy.types.Object) -> tuple[np.ndarray, np.ndarray]:
     The array is shared with a cache, so callers must not change it.
     """
 
-    path = Path(bpy.path.abspath(obj.data.filepath))
+    library = getattr(obj.data, "library", None)
+    try:
+        resolved = bpy.path.abspath(obj.data.filepath, library=library)
+    except TypeError:
+        resolved = bpy.path.abspath(obj.data.filepath)
+    path = Path(resolved)
     if not path.is_file():
         raise FileNotFoundError(f"The VDB file of '{obj.name}' is missing: {path}")
     shape = tuple(int(size) for size in obj.get(GRID_SHAPE_KEY) or ())

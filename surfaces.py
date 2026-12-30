@@ -10,6 +10,7 @@ import numpy as np
 from .volume_utils import _import_openvdb_module
 
 _MATERIAL_KEY = "medblend_surface_rgba"
+_MATERIAL_NAME_KEY = "medblend_surface_name"
 
 
 def extract_surface(
@@ -25,7 +26,7 @@ def extract_surface(
     grid = openvdb.FloatGrid()
     grid.copyFromArray(np.ascontiguousarray(array, dtype=np.float32))
     points, triangles, quads = grid.convertToPolygons(isovalue=float(level), adaptivity=0.0)
-    points = np.asarray(points, dtype=np.float64)
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     quads = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
     if len(triangles):
         raise RuntimeError("OpenVDB returned an adaptive surface")
@@ -34,6 +35,24 @@ def extract_surface(
     if len(quads) and enclosed_volume(points, quads) < 0:
         quads = quads[:, ::-1]
     return points, quads
+
+
+def mirror_surface_x(
+    points: np.ndarray, quads: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reflect a surface across local X while keeping outward face winding.
+
+    Used when placing a mesh in a left-handed voxel basis (determinant < 0):
+    mirroring both the mesh's local X coordinate and the object's local X axis
+    leaves every world vertex unchanged while making the object transform
+    right-handed so world-space face normals point outwards.
+    """
+
+    mirrored = points.copy()
+    if len(mirrored):
+        mirrored[:, 0] = -mirrored[:, 0]
+    flipped = quads[:, ::-1].copy() if len(quads) else quads
+    return mirrored, flipped
 
 
 def enclosed_volume(points: np.ndarray, quads: np.ndarray) -> float:
@@ -95,11 +114,10 @@ def surface_material(name: str, rgba: Sequence[float]) -> bpy.types.Material:
     rgba = [float(value) for value in rgba]
     for material in bpy.data.materials:
         stored = material.get(_MATERIAL_KEY)
-        if (
-            stored is not None
-            and material.name.startswith(name[:50])
-            and np.allclose(list(stored), rgba, atol=1e-6)
-        ):
+        if stored is None or not np.allclose(list(stored), rgba, atol=1e-6):
+            continue
+        stored_name = material.get(_MATERIAL_NAME_KEY)
+        if stored_name == name or (stored_name is None and material.name == name):
             return material
 
     material = bpy.data.materials.new(name)
@@ -118,4 +136,5 @@ def surface_material(name: str, rgba: Sequence[float]) -> bpy.types.Material:
     if rgba[3] < 1.0 and hasattr(material, "surface_render_method"):
         material.surface_render_method = "BLENDED"
     material[_MATERIAL_KEY] = rgba
+    material[_MATERIAL_NAME_KEY] = name
     return material

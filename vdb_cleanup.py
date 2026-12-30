@@ -60,21 +60,41 @@ def delete_vdbs(paths) -> tuple[int, int, list[str]]:
 
     # Checked again because the scene may have changed since they were listed.
     unused = set(find_unused_vdbs())
-    paths = [Path(path) for path in paths if Path(path) in unused]
-
-    # A deleted object leaves its volume datablock behind without users.
-    for volume in list(bpy.data.volumes):
-        if not volume.users and volume.get(GENERATED_VDB_KEY):
-            bpy.data.volumes.remove(volume)
+    seen: set[Path] = set()
+    to_delete: list[Path] = []
+    for raw_path in paths:
+        resolved = Path(raw_path).resolve()
+        if resolved in unused and resolved not in seen:
+            seen.add(resolved)
+            to_delete.append(resolved)
 
     count, freed, errors = 0, 0, []
-    for path in paths:
+    deleted: set[Path] = set()
+    for path in to_delete:
         try:
             size = path.stat().st_size
             path.unlink()
         except OSError as exc:
             errors.append(f"{path.name}: {exc}")
             continue
+        deleted.add(path)
         count += 1
         freed += size
+
+    # A deleted object leaves its volume datablock behind without users; drop
+    # only the orphan datablocks whose backing files were actually deleted.
+    if deleted:
+        for volume in list(bpy.data.volumes):
+            if not volume.users and volume.get(GENERATED_VDB_KEY):
+                filepath = getattr(volume, "filepath", "")
+                if not filepath:
+                    continue
+                library = getattr(volume, "library", None)
+                try:
+                    vol_path = Path(bpy.path.abspath(filepath, library=library)).resolve()
+                except TypeError:
+                    vol_path = Path(bpy.path.abspath(filepath)).resolve()
+                if vol_path in deleted:
+                    bpy.data.volumes.remove(volume)
+
     return count, freed, errors

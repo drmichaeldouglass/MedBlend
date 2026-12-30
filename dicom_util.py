@@ -98,7 +98,7 @@ def load_dicom_series(
             continue
         # Copies of the same slice (``IMG1.dcm`` and ``IMG1 (1).dcm``) would
         # otherwise be stacked twice and double the apparent slice count.
-        sop_uid = str(getattr(header, "SOPInstanceUID", ""))
+        sop_uid = str(getattr(header, "SOPInstanceUID", "") or "")
         if sop_uid:
             if sop_uid in seen_sop_uids:
                 continue

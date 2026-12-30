@@ -247,7 +247,10 @@ def _matches(
 
 def _candidate_name(base_name: str, counter: int) -> str:
     suffix = "" if counter == 0 else f"_{counter}"
-    return base_name[: _MAX_DATABLOCK_NAME - len(suffix)] + suffix
+    max_bytes = _MAX_DATABLOCK_NAME - len(suffix.encode("utf-8"))
+    encoded = base_name.encode("utf-8")
+    prefix = base_name if len(encoded) <= max_bytes else encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return prefix + suffix
 
 
 def get_preset_material(

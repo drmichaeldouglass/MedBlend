@@ -103,16 +103,20 @@ def load_ct_series(
     modality = str(getattr(selected_file, "Modality", "") or "")
     suv_note = ""
     units = ""
-    if modality == "CT":
-        units = "HU"
-    elif modality == "PT":
-        suv_factor, units = suv_scaling(sorted_images)
-        if suv_factor is None:
-            suv_note = f"PET values were left in their stored units because {units}."
-            units = str(getattr(sorted_images[0], "Units", "") or "")
-        else:
-            ct_volume = ct_volume * np.float32(suv_factor)
-    ct_volume, intensity_min, intensity_max = image_intensity_range(ct_volume)
+    try:
+        if modality == "CT":
+            units = "HU"
+        elif modality == "PT":
+            suv_factor, units = suv_scaling(sorted_images)
+            if suv_factor is None:
+                suv_note = f"PET values were left in their stored units because {units}."
+                units = str(getattr(sorted_images[0], "Units", "") or "")
+            else:
+                ct_volume = ct_volume * np.float32(suv_factor)
+        ct_volume, intensity_min, intensity_max = image_intensity_range(ct_volume)
+    except ValueError as exc:
+        show_message_box(str(exc), "Error", "ERROR")
+        return False
 
     slice_spacing = slice_spacing or 1.0
     spacing_values = (float(slice_spacing), float(spacing[0]), float(spacing[1]))
